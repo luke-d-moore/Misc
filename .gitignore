@@ -32,3 +32,6 @@
 /LinqExtensionMethods/LinqExtensionMethodsConsole/obj
 /LinqExtensionMethods/LinqExtensionMethodTests/bin
 /LinqExtensionMethods/LinqExtensionMethodTests/obj
+Bank/GetBankAccountInfo/GetBankAccountInfoTests/obj
+Bank/WithdrawAndTransferFunds/WithdrawAndTransferFunds/obj
+Bank/WithdrawAndTransferFunds/WithdrawAndTransferFundsTests/obj
