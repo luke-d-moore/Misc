@@ -259,6 +259,7 @@ public:
     }
 
     // Fused 1-pass evaluation: NN + Material + PSTs + Pawn Structure + Scaled King Safety + Space
+    // Fused 1-pass evaluation: NN + Material + PSTs + Pawn Structure + Scaled King Safety + Space + Endgame Mop-Up
     double evaluateHybrid(const Board &board) const
     {
         int active[40];
@@ -573,6 +574,33 @@ public:
                 classicalDiff -= 0.35;
             else if (classicalDiff > 0.5)
                 classicalDiff += 0.35;
+        }
+        // 6. Endgame Mop-Up & Passed-Pawn Escort (when ahead in low-material endgames)
+        if (whiteAttackPieces + blackAttackPieces <= 3 && std::abs(classicalDiff) >= 2.0)
+        {
+            int wkFile = wkSq & 7, wkRank = wkSq >> 3;
+            int bkFile = bkSq & 7, bkRank = bkSq >> 3;
+            int kingDist = std::abs(wkFile - bkFile) + std::abs(wkRank - bkRank);
+            if (classicalDiff >= 2.0)
+            {
+                double bkCenterDist = std::abs(bkFile - 3.5) + std::abs(bkRank - 3.5);
+                classicalDiff += 0.12 * bkCenterDist + 0.06 * (14 - kingDist);
+                for (int i = 0; i < numWP; ++i)
+                {
+                    int r = whitePawnSqs[i] >> 3;
+                    classicalDiff += 0.15 * r;
+                }
+            }
+            else if (classicalDiff <= -2.0)
+            {
+                double wkCenterDist = std::abs(wkFile - 3.5) + std::abs(wkRank - 3.5);
+                classicalDiff -= 0.12 * wkCenterDist + 0.06 * (14 - kingDist);
+                for (int i = 0; i < numBP; ++i)
+                {
+                    int r = 7 - (blackPawnSqs[i] >> 3);
+                    classicalDiff -= 0.15 * r;
+                }
+            }
         }
         double totalClassical = classicalDiff + pawnStructureScore + spaceScore + safetyScore;
         double classicalScore = std::tanh(totalClassical / 5.0);
@@ -1505,9 +1533,7 @@ const std::vector<OpeningLine> OPENINGS = {
     // 12. Flank Openings (English & Reti)
     {"English Opening: Reversed Sicilian", {"c2c4", "e7e5", "b1c3", "g8f6", "g1f3", "b8c6", "g2g3", "d7d5", "c4d5", "f6d5", "f1g2"}},
     {"English Opening: Symmetrical", {"c2c4", "c7c5", "b1c3", "b8c6", "g1f3", "g8f6", "g2g3", "g7g6", "f1g2", "f8g7"}},
-    {"Reti Opening: King's Indian Attack", {"g1f3", "d7d5", "g2g3", "g8f6", "f1g2", "c7c6", "e1g1", "c8g4", "d2d3", "b8d7", "b1d2", "e7e5"}}
-};
-
+    {"Reti Opening: King's Indian Attack", {"g1f3", "d7d5", "g2g3", "g8f6", "f1g2", "c7c6", "e1g1", "c8g4", "d2d3", "b8d7", "b1d2", "e7e5"}}};
 
 void runSelfPlay(ChessNet &net, int numGames)
 {
@@ -1940,7 +1966,8 @@ void playHuman(ChessNet &net, Color humanColor)
                       << " | Time: " << std::fixed << std::setprecision(2)
                       << (lastStats.timeMs / 1000.0) << "s";
         }
-        std::cout << "\n" << std::defaultfloat;
+        std::cout << "\n"
+                  << std::defaultfloat;
         if (!statusMessage.empty())
         {
             std::cout << statusMessage << "\n";
@@ -1979,7 +2006,7 @@ void playHuman(ChessNet &net, Color humanColor)
             if (aiMove != Move::NO_MOVE)
             {
                 lastStats = SearchStats{}; // Reset search stats on book moves
-                //statusMessage = "AI played from Opening Book (" + bookName + ")";
+                // statusMessage = "AI played from Opening Book (" + bookName + ")";
             }
             else
             {
@@ -2074,11 +2101,6 @@ int main(int argc, char *argv[])
     }
     else if (mode == "play")
     {
-        if (!net.load("chess_weights_to_play.bin"))
-        {
-            std::cout << "Error: chess_weights_to_play.bin not found. Run './chess_ai train' first!\n";
-            return 1;
-        }
         std::string sideChoice;
         if (argc > 2)
         {
@@ -2092,8 +2114,21 @@ int main(int argc, char *argv[])
         Color humanColor = (sideChoice == "b" || sideChoice == "B" || sideChoice == "black" || sideChoice == "Black")
                                ? Color::BLACK
                                : Color::WHITE;
+
+        Color aiColor = (humanColor == Color::WHITE) ? Color::BLACK : Color::WHITE;
+        std::string weightFile = (aiColor == Color::WHITE)
+                                     ? "Chessweights/chessweightsWhite.bin"
+                                     : "Chessweights/chessweightsBlack.bin";
+
+        if (!net.load(weightFile))
+        {
+            std::cout << "Error: " << weightFile << " not found!\n";
+            return 1;
+        }
+        std::cout << "Loaded AI weights: " << weightFile << "\n";
         playHuman(net, humanColor);
     }
+
     else
     {
         std::cout << "Usage:\n  ./chess_ai train          (Train on games.pgn if needed + self-play)\n  ./chess_ai play [w|b]     (Play against your trained model as White or Black)\n";
