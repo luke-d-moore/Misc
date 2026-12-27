@@ -1200,7 +1200,8 @@ double alphaBeta(Board &board, const ChessNet &net, TranspositionTable &tt, Sear
 }
 Move pickBestMove(Board &board, const ChessNet &net, TranspositionTable &tt,
                   int maxDepth, double epsilon, std::mt19937 &rng,
-                  int maxTimeMs = 0, SearchStats *outStats = nullptr, int numThreads = 1)
+                  int maxTimeMs = 0, SearchStats *outStats = nullptr, int numThreads = 1,
+                  const std::vector<uint64_t> &gameHashes = {})
 {
     auto searchStart = std::chrono::steady_clock::now();
     initLMR();
@@ -1227,7 +1228,7 @@ Move pickBestMove(Board &board, const ChessNet &net, TranspositionTable &tt,
         Board localBoard = board;
         Movelist moves = rootMoves;
         SearchControl sc;
-        std::vector<uint64_t> hashPath;
+        std::vector<uint64_t> hashPath = gameHashes;
         if (maxTimeMs > 0)
         {
             sc.useTimeLimit = true;
@@ -1337,7 +1338,7 @@ Move pickBestMove(Board &board, const ChessNet &net, TranspositionTable &tt,
             {
                 std::rotate(moves.begin(), it, it + 1);
             }
-            if (maxTimeMs > 0 && std::abs(bestScore) > 1.0)
+            if (maxTimeMs > 0 && d >= std::min(6, maxDepth) && std::abs(bestScore) > 1.0)
             {
                 globalStop.store(true, std::memory_order_relaxed);
                 break;
@@ -1346,12 +1347,27 @@ Move pickBestMove(Board &board, const ChessNet &net, TranspositionTable &tt,
 #pragma omp critical
         {
             totalNodesAllThreads += sc.nodes;
-            if (localCompletedDepth > globalCompletedDepth ||
-                (tid == 0 && localCompletedDepth >= globalCompletedDepth))
+            bool localFoundMate = (localCompletedDepth > 0 && std::abs(localFinalScore) > 1.0);
+            bool globalHasMate = (globalCompletedDepth > 0 && std::abs(globalFinalScore) > 1.0);
+
+            if (localCompletedDepth > 0)
             {
-                globalBestMove = localBestMove;
-                globalCompletedDepth = localCompletedDepth;
-                globalFinalScore = localFinalScore;
+                if (localFoundMate && !globalHasMate)
+                {
+                    globalBestMove = localBestMove;
+                    globalCompletedDepth = localCompletedDepth;
+                    globalFinalScore = localFinalScore;
+                }
+                else if (localFoundMate == globalHasMate)
+                {
+                    if (localCompletedDepth > globalCompletedDepth ||
+                        (tid == 0 && localCompletedDepth >= globalCompletedDepth))
+                    {
+                        globalBestMove = localBestMove;
+                        globalCompletedDepth = localCompletedDepth;
+                        globalFinalScore = localFinalScore;
+                    }
+                }
             }
         }
     }
@@ -1809,6 +1825,8 @@ void playHuman(ChessNet &net, Color humanColor)
     TranspositionTable tt(24);
     std::vector<std::string> moveHistory; // SAN strings for display/PGN
     std::vector<std::string> uciHistory;  // UCI strings for opening book matching
+    std::vector<uint64_t> gameHashes;     // Zobrist hashes since last irreversible move
+    gameHashes.push_back(board.hash());
     std::string statusMessage = "";
     bool resigned = false;
     bool isBlack = (humanColor == Color::BLACK);
@@ -1857,9 +1875,13 @@ void playHuman(ChessNet &net, Color humanColor)
                 statusMessage = "Invalid move (" + input + ")! Try again.";
                 continue;
             }
+            bool irreversible = board.isCapture(m) || (board.at(m.from()).type() == PieceType::PAWN);
             moveHistory.push_back(uci::moveToSan(board, m));
             uciHistory.push_back(uci::moveToUci(m));
             board.makeMove(m);
+            if (irreversible)
+                gameHashes.clear();
+            gameHashes.push_back(board.hash());
         }
         else
         {
@@ -1875,12 +1897,16 @@ void playHuman(ChessNet &net, Color humanColor)
             {
                 std::cout << "AI (" << (isBlack ? "White" : "Black") << ") is calculating (max " << timeout << "s)...\n"
                           << std::flush;
-                aiMove = pickBestMove(board, net, tt, maxDepth, playEpsilon, rng, timeout * 1000, &lastStats, omp_get_max_threads());
+                aiMove = pickBestMove(board, net, tt, maxDepth, playEpsilon, rng, timeout * 1000, &lastStats, omp_get_max_threads(), gameHashes);
             }
 
+            bool irreversible = board.isCapture(aiMove) || (board.at(aiMove.from()).type() == PieceType::PAWN);
             moveHistory.push_back(uci::moveToSan(board, aiMove));
             uciHistory.push_back(uci::moveToUci(aiMove));
             board.makeMove(aiMove);
+            if (irreversible)
+                gameHashes.clear();
+            gameHashes.push_back(board.hash());
         }
     }
     clearScreen();
