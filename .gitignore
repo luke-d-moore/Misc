@@ -35,3 +35,7 @@
 Bank/GetBankAccountInfo/GetBankAccountInfoTests/obj
 Bank/WithdrawAndTransferFunds/WithdrawAndTransferFunds/obj
 Bank/WithdrawAndTransferFunds/WithdrawAndTransferFundsTests/obj
+ChessAI/Games_Against_AI/
+ChessAI/chess_ai
+ChessAI/chess_analyzer
+ChessAI/playchess

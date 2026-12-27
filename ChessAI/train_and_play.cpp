@@ -260,6 +260,7 @@ public:
 
     // Fused 1-pass evaluation: NN + Material + PSTs + Pawn Structure + Scaled King Safety + Space
     // Fused 1-pass evaluation: NN + Material + PSTs + Pawn Structure + Scaled King Safety + Space + Endgame Mop-Up
+    // Fused 1-pass evaluation: NN + Material + PSTs + Pawn Structure + Scaled King Safety + Space + Endgame Mop-Up
     double evaluateHybrid(const Board &board) const
     {
         int active[40];
@@ -575,37 +576,39 @@ public:
             else if (classicalDiff > 0.5)
                 classicalDiff += 0.35;
         }
-        // 6. Endgame Mop-Up & Passed-Pawn Escort (when ahead in low-material endgames)
-        if (whiteAttackPieces + blackAttackPieces <= 3 && std::abs(classicalDiff) >= 2.0)
+        // 6. Endgame Mop-Up & Passed-Pawn Escort (when ahead against a lone/stripped enemy army)
+        if (std::abs(classicalDiff) >= 1.5)
         {
             int wkFile = wkSq & 7, wkRank = wkSq >> 3;
             int bkFile = bkSq & 7, bkRank = bkSq >> 3;
             int kingDist = std::abs(wkFile - bkFile) + std::abs(wkRank - bkRank);
-            if (classicalDiff >= 2.0)
+            if (classicalDiff >= 1.5 && blackAttackPieces <= 1)
             {
                 double bkCenterDist = std::abs(bkFile - 3.5) + std::abs(bkRank - 3.5);
-                classicalDiff += 0.12 * bkCenterDist + 0.06 * (14 - kingDist);
+                classicalDiff += 0.15 * bkCenterDist + 0.08 * (14 - kingDist);
                 for (int i = 0; i < numWP; ++i)
                 {
-                    int r = whitePawnSqs[i] >> 3;
-                    classicalDiff += 0.15 * r;
+                    int pFile = whitePawnSqs[i] & 7, pRank = whitePawnSqs[i] >> 3;
+                    int wkToPawn = std::abs(wkFile - pFile) + std::abs(wkRank - pRank);
+                    classicalDiff += 0.20 * pRank + 0.05 * (14 - wkToPawn);
                 }
             }
-            else if (classicalDiff <= -2.0)
+            else if (classicalDiff <= -1.5 && whiteAttackPieces <= 1)
             {
                 double wkCenterDist = std::abs(wkFile - 3.5) + std::abs(wkRank - 3.5);
-                classicalDiff -= 0.12 * wkCenterDist + 0.06 * (14 - kingDist);
+                classicalDiff -= 0.15 * wkCenterDist + 0.08 * (14 - kingDist);
                 for (int i = 0; i < numBP; ++i)
                 {
-                    int r = 7 - (blackPawnSqs[i] >> 3);
-                    classicalDiff -= 0.15 * r;
+                    int pFile = blackPawnSqs[i] & 7, pRank = blackPawnSqs[i] >> 3;
+                    int bkToPawn = std::abs(bkFile - pFile) + std::abs(bkRank - pRank);
+                    classicalDiff -= 0.20 * (7 - pRank) + 0.05 * (14 - bkToPawn);
                 }
             }
         }
         double totalClassical = classicalDiff + pawnStructureScore + spaceScore + safetyScore;
         double classicalScore = std::tanh(totalClassical / 5.0);
         double nnScore = evaluateFromActiveFast(active, count);
-        double tieBreaker = 0.0005 * totalClassical;
+        double tieBreaker = 0.002 * totalClassical;
         return std::clamp(0.45 * classicalScore + 0.55 * nnScore + tieBreaker, -0.999, 0.999);
     }
 
@@ -842,7 +845,7 @@ inline void sortMoves(Movelist &moves, const Board &board, Move ttMove, Move k1,
         }
         else if (m.typeOf() == Move::PROMOTION)
         {
-            scores[i] = 90000;
+            scores[i] = (m.promotionType() == PieceType::QUEEN) ? 95000 : 90000;
         }
         else if (m == k1)
         {
@@ -1562,8 +1565,8 @@ void runSelfPlay(ChessNet &net, int numGames)
             Board board;
             SelfPlayGameResult res;
 
-            res.history.reserve(150);
-            res.wasRandomMove.reserve(150);
+            res.history.reserve(220);
+            res.wasRandomMove.reserve(220);
 
             // Seed 80% of training games with one of the 13 curated openings
             if (gameIdx % 5 != 0)
@@ -1583,7 +1586,7 @@ void runSelfPlay(ChessNet &net, int numGames)
 
             double eps = std::max(0.01, 0.04 * (1.0 - static_cast<double>(gameIdx) / numGames));
             std::uniform_real_distribution<double> prob(0.0, 1.0);
-            while (board.isGameOver().first == GameResultReason::NONE && res.history.size() < 150)
+            while (board.isGameOver().first == GameResultReason::NONE && res.history.size() < 220)
             {
                 bool isRandom = (prob(rng) < eps);
                 Move m;
@@ -1607,9 +1610,28 @@ void runSelfPlay(ChessNet &net, int numGames)
             if (result == GameResult::LOSE)
             {
                 bool whiteWon = (board.sideToMove() == Color::BLACK);
-                double speedBonus = (res.history.size() < 70) ? 1.0 : 0.92;
+                double speedBonus = (res.history.size() < 80) ? 1.0 : 0.92;
                 res.outcome = (whiteWon ? 1.0 : -1.0) * speedBonus;
                 res.winner = whiteWon ? 1 : -1;
+            }
+            else if (reason == GameResultReason::NONE)
+            {
+                double eval = net.evaluateHybrid(board);
+                if (eval > 0.65)
+                {
+                    res.outcome = 0.85;
+                    res.winner = 1;
+                }
+                else if (eval < -0.65)
+                {
+                    res.outcome = -0.85;
+                    res.winner = -1;
+                }
+                else
+                {
+                    res.outcome = 0.0;
+                    res.winner = 0;
+                }
             }
             else
             {
@@ -1643,14 +1665,7 @@ void runSelfPlay(ChessNet &net, int numGames)
         long long hrs = totalSecs / 3600;
         long long mins = (totalSecs % 3600) / 60;
         long long secs = totalSecs % 60;
-        // std::cout << "[Stage 2 - Self-Play] Game " << completed << "/" << numGames
-        // << " | W: " << whiteWins << " B: " << blackWins << " D: " << draws
-        // << " | Eps: " << std::fixed << std::setprecision(3) << batchEps
-        // << " | Time: "
-        // << std::setfill('0') << std::setw(2) << hrs << ":"
-        // << std::setfill('0') << std::setw(2) << mins << ":"
-        // << std::setfill('0') << std::setw(2) << secs << "\n";
-        // net.save("chess_weights.bin");
+
         std::cout << "[Stage 2 - Self-Play] Game " << completed << "/" << numGames
                   << " | W: " << whiteWins << " B: " << blackWins << " D: " << draws
                   << " | Eps: " << std::fixed << std::setprecision(3) << batchEps
@@ -1665,7 +1680,6 @@ void runSelfPlay(ChessNet &net, int numGames)
         {
             net.save("Chessweights/chessweightsDepth" + std::to_string(depth) + "_" + std::to_string(completed) + "-new_games.bin");
         }
-        // et.save("Chessweights/chessweightsDepth12_" + std::to_string(completed) + "-2games.bin");
     }
 }
 // ============================================================================
@@ -1845,13 +1859,14 @@ Move getBookMove(const Board &board, const std::vector<std::string> &uciHistory,
     std::vector<std::pair<Move, std::string>> candidates;
     size_t ply = uciHistory.size();
 
+    Movelist legal;
+    movegen::legalmoves(legal, board);
+
     for (const auto &line : OPENINGS)
     {
-        // Check if this opening has a next move at the current ply
         if (line.moves.size() <= ply)
             continue;
 
-        // Verify that every move played so far matches this opening's prefix
         bool matches = true;
         for (size_t i = 0; i < ply; ++i)
         {
@@ -1865,7 +1880,7 @@ Move getBookMove(const Board &board, const std::vector<std::string> &uciHistory,
         if (matches)
         {
             Move bookMove = uci::uciToMove(board, line.moves[ply]);
-            if (bookMove != Move::NO_MOVE)
+            if (bookMove != Move::NO_MOVE && std::find(legal.begin(), legal.end(), bookMove) != legal.end())
             {
                 candidates.push_back({bookMove, line.name});
             }
@@ -1875,7 +1890,6 @@ Move getBookMove(const Board &board, const std::vector<std::string> &uciHistory,
     if (candidates.empty())
         return Move::NO_MOVE;
 
-    // Pick randomly among all matching opening lines so the AI varies its repertoire
     std::uniform_int_distribution<size_t> dist(0, candidates.size() - 1);
     auto chosen = candidates[dist(rng)];
     outOpeningName = chosen.second;
