@@ -1200,7 +1200,8 @@ double alphaBeta(Board &board, const ChessNet &net, TranspositionTable &tt, Sear
 }
 Move pickBestMove(Board &board, const ChessNet &net, TranspositionTable &tt,
                   int maxDepth, double epsilon, std::mt19937 &rng,
-                  int maxTimeMs = 0, SearchStats *outStats = nullptr, int numThreads = 1)
+                  int maxTimeMs = 0, SearchStats *outStats = nullptr, int numThreads = 1,
+                  const std::vector<uint64_t> &gameHashes = {})
 {
     auto searchStart = std::chrono::steady_clock::now();
     initLMR();
@@ -1227,7 +1228,7 @@ Move pickBestMove(Board &board, const ChessNet &net, TranspositionTable &tt,
         Board localBoard = board;
         Movelist moves = rootMoves;
         SearchControl sc;
-        std::vector<uint64_t> hashPath;
+        std::vector<uint64_t> hashPath = gameHashes;
         if (maxTimeMs > 0)
         {
             sc.useTimeLimit = true;
@@ -1337,7 +1338,7 @@ Move pickBestMove(Board &board, const ChessNet &net, TranspositionTable &tt,
             {
                 std::rotate(moves.begin(), it, it + 1);
             }
-            if (maxTimeMs > 0 && std::abs(bestScore) > 1.0)
+            if (maxTimeMs > 0 && d >= std::min(6, maxDepth) && std::abs(bestScore) > 1.0)
             {
                 globalStop.store(true, std::memory_order_relaxed);
                 break;
@@ -1346,12 +1347,27 @@ Move pickBestMove(Board &board, const ChessNet &net, TranspositionTable &tt,
 #pragma omp critical
         {
             totalNodesAllThreads += sc.nodes;
-            if (localCompletedDepth > globalCompletedDepth ||
-                (tid == 0 && localCompletedDepth >= globalCompletedDepth))
+            bool localFoundMate = (localCompletedDepth > 0 && std::abs(localFinalScore) > 1.0);
+            bool globalHasMate = (globalCompletedDepth > 0 && std::abs(globalFinalScore) > 1.0);
+
+            if (localCompletedDepth > 0)
             {
-                globalBestMove = localBestMove;
-                globalCompletedDepth = localCompletedDepth;
-                globalFinalScore = localFinalScore;
+                if (localFoundMate && !globalHasMate)
+                {
+                    globalBestMove = localBestMove;
+                    globalCompletedDepth = localCompletedDepth;
+                    globalFinalScore = localFinalScore;
+                }
+                else if (localFoundMate == globalHasMate)
+                {
+                    if (localCompletedDepth > globalCompletedDepth ||
+                        (tid == 0 && localCompletedDepth >= globalCompletedDepth))
+                    {
+                        globalBestMove = localBestMove;
+                        globalCompletedDepth = localCompletedDepth;
+                        globalFinalScore = localFinalScore;
+                    }
+                }
             }
         }
     }
@@ -1545,9 +1561,7 @@ void runSelfPlay(ChessNet &net, int numGames)
     const int depth = 12;
     uint32_t baseSeed = std::random_device{}();
     net.syncFloatWeights();
-
-    // Save initial 0-game weights
-    // net.save("chessweights0games.bin");
+    std::filesystem::create_directories("Chessweights");
 
     std::cout << "Running parallel self-play across " << omp_get_max_threads() << " CPU threads...\n";
     auto startTime = std::chrono::steady_clock::now();
@@ -1564,11 +1578,13 @@ void runSelfPlay(ChessNet &net, int numGames)
             TranspositionTable tt(17);
             Board board;
             SelfPlayGameResult res;
+            std::vector<uint64_t> gameHashes;
 
             res.history.reserve(220);
             res.wasRandomMove.reserve(220);
+            gameHashes.push_back(board.hash());
 
-            // Seed 80% of training games with one of the 13 curated openings
+            // Seed 80% of training games with one of the curated openings
             if (gameIdx % 5 != 0)
             {
                 const auto &line = OPENINGS[gameIdx % OPENINGS.size()];
@@ -1577,9 +1593,13 @@ void runSelfPlay(ChessNet &net, int numGames)
                     Move m = uci::uciToMove(board, uciStr);
                     if (m != Move::NO_MOVE)
                     {
+                        bool irreversible = board.isCapture(m) || (board.at(m.from()).type() == PieceType::PAWN);
                         board.makeMove(m);
                         res.history.push_back(board);
                         res.wasRandomMove.push_back(true); // Don't backpropagate forced book moves
+                        if (irreversible)
+                            gameHashes.clear();
+                        gameHashes.push_back(board.hash());
                     }
                 }
             }
@@ -1599,12 +1619,15 @@ void runSelfPlay(ChessNet &net, int numGames)
                 }
                 else
                 {
-                    // Self-play at depth 10 now takes roughly the same time as depth 8 did previously
-                    m = pickBestMove(board, net, tt, depth, 0.0, rng, 0, nullptr, 1);
+                    m = pickBestMove(board, net, tt, depth, 0.0, rng, 0, nullptr, 1, gameHashes);
                 }
+                bool irreversible = board.isCapture(m) || (board.at(m.from()).type() == PieceType::PAWN);
                 board.makeMove(m);
                 res.history.push_back(board);
                 res.wasRandomMove.push_back(isRandom);
+                if (irreversible)
+                    gameHashes.clear();
+                gameHashes.push_back(board.hash());
             }
             auto [reason, result] = board.isGameOver();
             if (result == GameResult::LOSE)
