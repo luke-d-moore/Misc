@@ -258,8 +258,6 @@ public:
         return std::tanh(outSum);
     }
 
-    // Fused 1-pass evaluation: NN + Material + PSTs + Pawn Structure + Scaled King Safety + Space
-    // Fused 1-pass evaluation: NN + Material + PSTs + Pawn Structure + Scaled King Safety + Space + Endgame Mop-Up
     // Fused 1-pass evaluation: NN + Material + PSTs + Pawn Structure + Scaled King Safety + Space + Endgame Mop-Up
     double evaluateHybrid(const Board &board) const
     {
@@ -502,7 +500,7 @@ public:
             }
             else if (!cr.has(Color::WHITE))
             {
-                safetyScore -= 0.45 * attackScale;
+                safetyScore -= (hasBlackQueen ? 0.65 : 0.45) * attackScale;
             }
             int zoneAttackers = 0;
             for (int i = 0; i < numBAtt; ++i)
@@ -537,7 +535,7 @@ public:
             }
             else if (!cr.has(Color::BLACK))
             {
-                safetyScore += 0.45 * attackScale;
+                safetyScore += (hasWhiteQueen ? 0.65 : 0.45) * attackScale;
             }
             int zoneAttackers = 0;
             for (int i = 0; i < numWAtt; ++i)
@@ -551,6 +549,7 @@ public:
                 safetyScore += 0.42 * (zoneAttackers - 1) * zoneAttackers + qBonus;
             }
         }
+
         if (numWAtt > numBAtt)
             classicalDiff += 0.25 * (numWAtt - numBAtt);
         else if (numBAtt > numWAtt)
@@ -569,13 +568,19 @@ public:
         if (board.at(Square(52)) == Piece::BLACKPAWN && board.at(Square(44)) != Piece::NONE)
             pawnStructureScore += 0.28;
         // 5. Penalize Queen trades when down material (keep attacking chances alive)
+        // 5. Queen Trade Logic: Keep Queens on for gambit/development attacks; only simplify when clearly up material
         if (!hasWhiteQueen && !hasBlackQueen)
         {
             if (classicalDiff < -0.5)
-                classicalDiff -= 0.35;
-            else if (classicalDiff > 0.5)
-                classicalDiff += 0.35;
+                classicalDiff -= 0.35; // Penalize trading Queens when behind
+            else if (classicalDiff >= 2.0)
+                classicalDiff += 0.35; // Only reward simplifying into an endgame when up >= 2.0 pawns
+            else if (whiteDeveloped - blackDeveloped >= 2)
+                classicalDiff -= 0.25; // White has a gambit/development lead -> keep Queens on to attack!
+            else if (blackDeveloped - whiteDeveloped >= 2)
+                classicalDiff += 0.25; // Black has a gambit/development lead -> keep Queens on to attack!
         }
+
         // 6. Endgame Mop-Up & Passed-Pawn Escort (when ahead against a lone/stripped enemy army)
         if (std::abs(classicalDiff) >= 1.5)
         {
@@ -676,79 +681,105 @@ enum class TTFlag : uint8_t
     LOWER = 2,
     UPPER = 3
 };
-struct TTEntry
+
+struct AtomicTTEntry
 {
-    uint64_t key = 0;
-    double score = 0.0;
-    int16_t depth = -1;
-    TTFlag flag = TTFlag::NONE;
-    Move bestMove = Move::NO_MOVE;
+    std::atomic<uint64_t> keyXorData{0};
+    std::atomic<uint64_t> data{0};
 };
+
 class TranspositionTable
 {
 public:
-    std::vector<TTEntry> table;
+    std::vector<AtomicTTEntry> table;
     size_t mask;
+
     explicit TranspositionTable(size_t powerOfTwo = 18)
     {
         size_t size = size_t(1) << powerOfTwo;
         table.resize(size);
         mask = size - 1;
     }
+
     void clear()
     {
-        std::fill(table.begin(), table.end(), TTEntry{});
+        for (auto &slot : table)
+        {
+            slot.keyXorData.store(0, std::memory_order_relaxed);
+            slot.data.store(0, std::memory_order_relaxed);
+        }
     }
-    static inline uint64_t computeSignature(uint64_t key, int depth, double score, TTFlag flag, Move bestMove)
+
+    static inline uint64_t packData(int depth, double score, TTFlag flag, Move bestMove)
     {
-        uint64_t scoreBits = 0;
-        std::memcpy(&scoreBits, &score, sizeof(double));
-        return key ^ scoreBits ^ (static_cast<uint64_t>(bestMove.move()) << 16) ^ (static_cast<uint64_t>(static_cast<uint16_t>(depth)) << 32) ^ (static_cast<uint64_t>(flag) << 48);
+        // Quantize score to int32 (1e-6 precision) so everything fits in 64 bits
+        int32_t qScore = static_cast<int32_t>(std::round(score * 1000000.0));
+        uint64_t uScore = static_cast<uint32_t>(qScore);
+        uint64_t uMove = static_cast<uint16_t>(bestMove.move());
+        uint64_t uDepth = static_cast<uint8_t>(std::clamp(depth, 0, 255));
+        uint64_t uFlag = static_cast<uint8_t>(flag);
+        return uScore | (uMove << 32) | (uDepth << 48) | (uFlag << 56);
     }
+
     bool probe(uint64_t key, int depth, double alpha, double beta, double &outScore, Move &outBestMove) const
     {
-        TTEntry entry = table[key & mask];
-        if (entry.flag != TTFlag::NONE &&
-            entry.key == computeSignature(key, entry.depth, entry.score, entry.flag, entry.bestMove))
+        const AtomicTTEntry &slot = table[key & mask];
+        uint64_t k = slot.keyXorData.load(std::memory_order_relaxed);
+        uint64_t d = slot.data.load(std::memory_order_relaxed);
+
+        if ((k ^ d) != key || d == 0)
+            return false;
+
+        TTFlag flag = static_cast<TTFlag>((d >> 56) & 0xFF);
+        if (flag == TTFlag::NONE)
+            return false;
+
+        int entryDepth = static_cast<int>((d >> 48) & 0xFF);
+        uint16_t rawMove = static_cast<uint16_t>((d >> 32) & 0xFFFF);
+        int32_t qScore = static_cast<int32_t>(d & 0xFFFFFFFFULL);
+        double entryScore = static_cast<double>(qScore) / 1000000.0;
+
+        outBestMove = Move(rawMove);
+        if (entryDepth >= depth)
         {
-            outBestMove = entry.bestMove;
-            if (entry.depth >= depth)
+            if (flag == TTFlag::EXACT)
             {
-                if (entry.flag == TTFlag::EXACT)
-                {
-                    outScore = entry.score;
-                    return true;
-                }
-                if (entry.flag == TTFlag::LOWER && entry.score >= beta)
-                {
-                    outScore = entry.score;
-                    return true;
-                }
-                if (entry.flag == TTFlag::UPPER && entry.score <= alpha)
-                {
-                    outScore = entry.score;
-                    return true;
-                }
+                outScore = entryScore;
+                return true;
+            }
+            if (flag == TTFlag::LOWER && entryScore >= beta)
+            {
+                outScore = entryScore;
+                return true;
+            }
+            if (flag == TTFlag::UPPER && entryScore <= alpha)
+            {
+                outScore = entryScore;
+                return true;
             }
         }
         return false;
     }
+
     void store(uint64_t key, int depth, double score, TTFlag flag, Move bestMove)
     {
-        TTEntry &slot = table[key & mask];
-        uint64_t sig = computeSignature(key, depth, score, flag, bestMove);
-        if (slot.flag == TTFlag::NONE || depth >= slot.depth || slot.key != sig)
+        AtomicTTEntry &slot = table[key & mask];
+        uint64_t oldK = slot.keyXorData.load(std::memory_order_relaxed);
+        uint64_t oldD = slot.data.load(std::memory_order_relaxed);
+
+        int oldDepth = static_cast<int>((oldD >> 48) & 0xFF);
+        uint16_t oldMove = static_cast<uint16_t>((oldD >> 32) & 0xFFFF);
+
+        if ((oldK ^ oldD) != key || depth >= oldDepth)
         {
-            TTEntry newEntry;
-            newEntry.score = score;
-            newEntry.depth = static_cast<int16_t>(depth);
-            newEntry.flag = flag;
-            newEntry.bestMove = (bestMove != Move::NO_MOVE) ? bestMove : slot.bestMove;
-            newEntry.key = computeSignature(key, newEntry.depth, newEntry.score, newEntry.flag, newEntry.bestMove);
-            slot = newEntry;
+            Move finalMove = (bestMove != Move::NO_MOVE) ? bestMove : Move(oldMove);
+            uint64_t newD = packData(depth, score, flag, finalMove);
+            slot.data.store(newD, std::memory_order_relaxed);
+            slot.keyXorData.store(key ^ newD, std::memory_order_relaxed);
         }
     }
 };
+
 constexpr int MAX_PLY = 64;
 int LMR_TABLE[64][64];
 bool lmrInitialized = false;
@@ -882,36 +913,69 @@ double quiesce(Board &board, const ChessNet &net, SearchControl &sc, double alph
 {
     if (sc.timeExpired())
         return 0.0;
-    double standPat = net.evaluateHybrid(board);
+
+    bool inCheck = board.inCheck();
     int stackIdx = std::min(ply, MAX_PLY + 11);
+    Movelist &allMoves = sc.qFilterStack[stackIdx];
+    Movelist &moves = sc.moveStack[stackIdx];
+    allMoves.clear();
+    moves.clear();
+    movegen::legalmoves(allMoves, board);
+
+    if (allMoves.empty())
+    {
+        if (inCheck)
+        {
+            double mateScore = 1.5 - (ply * 0.01);
+            return (board.sideToMove() == Color::WHITE) ? -mateScore : mateScore;
+        }
+        return (board.sideToMove() == Color::WHITE) ? -0.12 : 0.12; // Stalemate
+    }
+
+    double standPat = 0.0;
+    if (!inCheck)
+    {
+        standPat = net.evaluateHybrid(board);
+        if (board.sideToMove() == Color::WHITE)
+        {
+            if (standPat >= beta)
+                return beta;
+            if (qDepth <= 0)
+                return standPat;
+            if (standPat > alpha)
+                alpha = standPat;
+        }
+        else
+        {
+            if (standPat <= alpha)
+                return alpha;
+            if (qDepth <= 0)
+                return standPat;
+            if (standPat < beta)
+                beta = standPat;
+        }
+    }
+
+    for (const auto &m : allMoves)
+    {
+        if (inCheck || board.isCapture(m) || m.typeOf() == Move::PROMOTION ||
+            (qDepth == 4 && board.givesCheck(m) != CheckType::NO_CHECK))
+        {
+            moves.add(m);
+        }
+    }
+
+    sortMoves(moves, board, Move::NO_MOVE, Move::NO_MOVE, Move::NO_MOVE, sc.history);
     if (board.sideToMove() == Color::WHITE)
     {
-        if (standPat >= beta)
-            return beta;
-        if (qDepth <= 0)
-            return standPat;
-        if (standPat > alpha)
-            alpha = standPat;
-        Movelist &allMoves = sc.qFilterStack[stackIdx];
-        Movelist &moves = sc.moveStack[stackIdx];
-        allMoves.clear();
-        moves.clear();
-        movegen::legalmoves(allMoves, board);
-
-        for (const auto &m : allMoves)
-        {
-            if (board.isCapture(m) || m.typeOf() == Move::PROMOTION || (qDepth == 4 && board.givesCheck(m) != CheckType::NO_CHECK))
-            {
-                moves.add(m);
-            }
-        }
-
-        sortMoves(moves, board, Move::NO_MOVE, Move::NO_MOVE, Move::NO_MOVE, sc.history);
         for (const auto &move : moves)
         {
-            double victimVal = std::abs(getPieceValue(board.at(move.to())));
-            if (standPat + (victimVal / 5.0) + 0.25 < alpha && move.typeOf() != Move::PROMOTION)
-                continue;
+            if (!inCheck && move.typeOf() != Move::PROMOTION)
+            {
+                double victimVal = std::abs(getPieceValue(board.at(move.to())));
+                if (standPat + (victimVal / 5.0) + 0.25 < alpha)
+                    continue;
+            }
             board.makeMove(move);
             double score = quiesce(board, net, sc, alpha, beta, ply + 1, qDepth - 1);
             board.unmakeMove(move);
@@ -926,32 +990,14 @@ double quiesce(Board &board, const ChessNet &net, SearchControl &sc, double alph
     }
     else
     {
-        if (standPat <= alpha)
-            return alpha;
-        if (qDepth <= 0)
-            return standPat;
-        if (standPat < beta)
-            beta = standPat;
-        Movelist &allMoves = sc.qFilterStack[stackIdx];
-        Movelist &moves = sc.moveStack[stackIdx];
-        allMoves.clear();
-        moves.clear();
-        movegen::legalmoves(allMoves, board);
-
-        for (const auto &m : allMoves)
-        {
-            if (board.isCapture(m) || m.typeOf() == Move::PROMOTION || (qDepth == 4 && board.givesCheck(m) != CheckType::NO_CHECK))
-            {
-                moves.add(m);
-            }
-        }
-
-        sortMoves(moves, board, Move::NO_MOVE, Move::NO_MOVE, Move::NO_MOVE, sc.history);
         for (const auto &move : moves)
         {
-            double victimVal = std::abs(getPieceValue(board.at(move.to())));
-            if (standPat - (victimVal / 5.0) - 0.25 > beta && move.typeOf() != Move::PROMOTION)
-                continue;
+            if (!inCheck && move.typeOf() != Move::PROMOTION)
+            {
+                double victimVal = std::abs(getPieceValue(board.at(move.to())));
+                if (standPat - (victimVal / 5.0) - 0.25 > beta)
+                    continue;
+            }
             board.makeMove(move);
             double score = quiesce(board, net, sc, alpha, beta, ply + 1, qDepth - 1);
             board.unmakeMove(move);
@@ -998,7 +1044,7 @@ double alphaBeta(Board &board, const ChessNet &net, TranspositionTable &tt, Sear
     {
         if (result == GameResult::LOSE)
         {
-            double mateScore = 1.0 + (depth * 0.01);
+            double mateScore = 1.5 - (ply * 0.01);
             return (board.sideToMove() == Color::WHITE) ? -mateScore : mateScore;
         }
         return (board.sideToMove() == Color::WHITE) ? -0.12 : 0.12;
@@ -1125,10 +1171,15 @@ double alphaBeta(Board &board, const ChessNet &net, TranspositionTable &tt, Sear
                 break;
             }
         }
-        TTFlag flag = (maxEval <= origAlpha)  ? TTFlag::UPPER
-                      : (maxEval >= origBeta) ? TTFlag::LOWER
-                                              : TTFlag::EXACT;
-        tt.store(hash, depth, maxEval, flag, bestMove);
+
+        if (std::abs(maxEval + 0.12) > 1e-6 && std::abs(maxEval - 0.12) > 1e-6)
+        {
+            TTFlag flag = (maxEval <= origAlpha)  ? TTFlag::UPPER
+                          : (maxEval >= origBeta) ? TTFlag::LOWER
+                                                  : TTFlag::EXACT;
+            tt.store(hash, depth, maxEval, flag, bestMove);
+        }
+
         return maxEval;
     }
     else
@@ -1191,10 +1242,14 @@ double alphaBeta(Board &board, const ChessNet &net, TranspositionTable &tt, Sear
                 break;
             }
         }
-        TTFlag flag = (minEval >= origBeta)    ? TTFlag::LOWER
-                      : (minEval <= origAlpha) ? TTFlag::UPPER
-                                               : TTFlag::EXACT;
-        tt.store(hash, depth, minEval, flag, bestMove);
+        if (std::abs(minEval + 0.12) > 1e-6 && std::abs(minEval - 0.12) > 1e-6)
+        {
+            TTFlag flag = (minEval >= origBeta)    ? TTFlag::LOWER
+                          : (minEval <= origAlpha) ? TTFlag::UPPER
+                                                   : TTFlag::EXACT;
+            tt.store(hash, depth, minEval, flag, bestMove);
+        }
+
         return minEval;
     }
 }
@@ -1542,10 +1597,28 @@ const std::vector<OpeningLine> OPENINGS = {
     {"Benko Gambit Accepted", {"d2d4", "g8f6", "c2c4", "c7c5", "d4d5", "b7b5", "c4b5", "a7a6", "b5a6", "g7g6", "b1c3", "f8a6"}},
     {"Dutch Defense: Leningrad", {"d2d4", "f7f5", "g2g3", "g8f6", "f1g2", "g7g6", "g1f3", "f8g7", "e1g1", "e8g8", "c2c4", "d7d6"}},
 
-    // 12. Flank Openings (English & Reti)
-    {"English Opening: Reversed Sicilian", {"c2c4", "e7e5", "b1c3", "g8f6", "g1f3", "b8c6", "g2g3", "d7d5", "c4d5", "f6d5", "f1g2"}},
-    {"English Opening: Symmetrical", {"c2c4", "c7c5", "b1c3", "b8c6", "g1f3", "g8f6", "g2g3", "g7g6", "f1g2", "f8g7"}},
-    {"Reti Opening: King's Indian Attack", {"g1f3", "d7d5", "g2g3", "g8f6", "f1g2", "c7c6", "e1g1", "c8g4", "d2d3", "b8d7", "b1d2", "e7e5"}}};
+    // 12. English Opening (1. c4)
+    {"English Opening: Reversed Sicilian (1...e5)", {"c2c4", "e7e5", "b1c3", "g8f6", "g1f3", "b8c6", "g2g3", "d7d5", "c4d5", "f6d5", "f1g2"}},
+    {"English Opening: Four Knights (1...e5)", {"c2c4", "e7e5", "b1c3", "g8f6", "g1f3", "b8c6", "e2e3", "f8b4", "d1c2", "e8g8"}},
+    {"English Opening: Symmetrical Main Line (1...c5)", {"c2c4", "c7c5", "b1c3", "b8c6", "g1f3", "g8f6", "g2g3", "g7g6", "f1g2", "f8g7", "e1g1", "e8g8"}},
+    {"English Opening: Symmetrical Hedgehog Setup (1...c5)", {"c2c4", "c7c5", "g1f3", "g8f6", "b1c3", "e7e6", "g2g3", "b7b6", "f1g2", "c8b7", "e1g1", "f8e7"}},
+    {"English Opening: Anglo-Indian King's Indian (1...Nf6)", {"c2c4", "g8f6", "b1c3", "g7g6", "g2g3", "f8g7", "f1g2", "e8g8", "e2e4", "d7d6", "g1e2"}},
+    {"English Opening: Anglo-Indian Queen's Indian (1...Nf6)", {"c2c4", "g8f6", "g1f3", "e7e6", "g2g3", "b7b6", "f1g2", "c8b7", "e1g1", "f8e7", "b1c3"}},
+    {"English Opening: Agincourt Defense (1...e6)", {"c2c4", "e7e6", "g1f3", "d7d5", "g2g3", "g8f6", "f1g2", "f8e7", "e1g1", "e8g8", "b2b3"}},
+    {"English Opening: Anglo-Dutch (1...f5)", {"c2c4", "f7f5", "g2g3", "g8f6", "f1g2", "g7g6", "b1c3", "f8g7", "d2d3", "e8g8"}},
+
+    // 13. Reti & Zukertort Openings (1. Nf3)
+    {"Reti Opening: King's Indian Attack (1...d5)", {"g1f3", "d7d5", "g2g3", "g8f6", "f1g2", "c7c6", "e1g1", "c8g4", "d2d3", "b8d7", "b1d2", "e7e5"}},
+    {"Reti Opening: Gambit Accepted (1...d5 2. c4 dxc4)", {"g1f3", "d7d5", "c2c4", "d5c4", "e2e3", "g8f6", "f1c4", "e7e6", "e1g1", "c7c5", "d2d4"}},
+    {"Reti Opening: Slav Setup (1...d5 2. c4 c6)", {"g1f3", "d7d5", "c2c4", "c7c6", "b2b3", "g8f6", "g2g3", "c8f5", "f1g2", "e7e6", "e1g1"}},
+    {"Reti Opening: Advance Variation (1...d5 2. c4 d4)", {"g1f3", "d7d5", "c2c4", "d5d4", "b2b4", "f7f6", "e2e3", "e7e5", "c4c5", "a7a5"}},
+    {"Reti Opening: Symmetrical Double Fianchetto (1...Nf6)", {"g1f3", "g8f6", "c2c4", "g7g6", "b2b4", "f8g7", "c1b2", "e8g8", "g2g3", "d7d6", "f1g2"}},
+    {"Reti Opening: Catalan Transposition (1...Nf6 2. c4 e6)", {"g1f3", "g8f6", "c2c4", "e7e6", "g2g3", "d7d5", "f1g2", "f8e7", "e1g1", "e8g8", "d2d4"}},
+    {"Reti Opening: Sicilian Reversed (1...c5)", {"g1f3", "c7c5", "c2c4", "b8c6", "b1c3", "g7g6", "e2e3", "g8f6", "d2d4", "c5d4", "f3d4"}},
+    {"Reti Opening: Modern / Pirc Setup (1...g6)", {"g1f3", "g7g6", "e2e4", "f8g7", "d2d4", "d7d6", "b1c3", "g8f6", "f1e2", "e8g8"}},
+    {"Reti Opening: Larsen / Nimzo-Larsen Setup (1...e6)", {"g1f3", "e7e6", "b2b3", "d7d5", "c1b2", "g8f6", "e2e3", "f8e7", "c2c4", "e8g8"}}
+
+};
 
 // ============================================================================
 // 6. TERMINAL DISPLAY & HUMAN PLAY MODE
@@ -1721,9 +1794,23 @@ void saveGameToFile(const std::vector<std::string> &moveHistory, const std::stri
 
 Move getBookMove(const Board &board, const std::vector<std::string> &uciHistory, std::mt19937 &rng, std::string &outOpeningName)
 {
-    std::vector<std::pair<Move, std::string>> candidates;
     size_t ply = uciHistory.size();
 
+    // 1. Custom weighted selection for White's first move (ply == 0)
+    if (ply == 0 && board.sideToMove() == Color::WHITE)
+    {
+        // Weights: e4 (35%), d4 (35%), Nf3 (20%), c4 (10%)
+        const std::vector<std::string> firstMoves = {"e2e4", "d2d4", "g1f3", "c2c4"};
+        const std::vector<std::string> moveNames = {"King's Pawn Opening", "Queen's Pawn Opening", "Reti / Zukertort Opening", "English Opening"};
+        std::discrete_distribution<size_t> weightedDist({35, 35, 20, 10});
+
+        size_t choice = weightedDist(rng);
+        outOpeningName = moveNames[choice];
+        return uci::uciToMove(board, firstMoves[choice]);
+    }
+
+    // 2. Existing book lookup for all subsequent moves (and when AI is Black)
+    std::vector<std::pair<Move, std::string>> candidates;
     Movelist legal;
     movegen::legalmoves(legal, board);
 
@@ -1891,7 +1978,6 @@ void playHuman(ChessNet &net, Color humanColor)
             if (aiMove != Move::NO_MOVE)
             {
                 lastStats = SearchStats{}; // Reset search stats on book moves
-                // statusMessage = "AI played from Opening Book (" + bookName + ")";
             }
             else
             {
@@ -1964,8 +2050,21 @@ int main(int argc, char *argv[])
     }
     else
     {
-        std::cout << "Play as White or Black? (w/b): ";
-        std::cin >> sideChoice;
+        while (true)
+        {
+            std::cout << "Play as White or Black? (w/b): ";
+            if (!(std::cin >> sideChoice))
+            {
+                sideChoice = "w";
+                break;
+            }
+            if (sideChoice == "w" || sideChoice == "W" || sideChoice == "white" || sideChoice == "White" ||
+                sideChoice == "b" || sideChoice == "B" || sideChoice == "black" || sideChoice == "Black")
+            {
+                break;
+            }
+            std::cout << "Invalid choice '" << sideChoice << "'. Please enter 'w' or 'b'.\n";
+        }
     }
     Color humanColor = (sideChoice == "b" || sideChoice == "B" || sideChoice == "black" || sideChoice == "Black")
                            ? Color::BLACK
