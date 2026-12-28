@@ -1048,29 +1048,6 @@ double alphaBeta(Board &board, const ChessNet &net, TranspositionTable &tt, Sear
         return 0.0;
     }
 
-    // Detect 2-fold repetition inside the search tree (skip root ply == 0)
-    // if (ply > 0)
-    // {
-    //     for (int i = static_cast<int>(hashPath.size()) - 2; i >= 0; i -= 2)
-    //     {
-    //         if (hashPath[i] == hash)
-    //         {
-    //             return (board.sideToMove() == Color::WHITE) ? -0.12 : 0.12;
-    //         }
-    //     }
-    // }
-
-    // auto [reason, result] = board.isGameOver();
-    // if (reason != GameResultReason::NONE)
-    // {
-    //     if (result == GameResult::LOSE)
-    //     {
-    //         double mateScore = 1.5 - (ply * 0.01);
-    //         return (board.sideToMove() == Color::WHITE) ? -mateScore : mateScore;
-    //     }
-    //     return (board.sideToMove() == Color::WHITE) ? -0.12 : 0.12;
-    // }
-
     double ttScore = 0.0;
     Move ttMove = Move::NO_MOVE;
     if (tt.probe(hash, depth, alpha, beta, ttScore, ttMove))
