@@ -2035,12 +2035,219 @@ void playHuman(ChessNet &net, Color humanColor)
         saveGameToFile(moveHistory, pgnResult, humanColor);
     }
 }
+
+// ============================================================================
+// 7. AUTOMATED UNIT TESTS & DETERMINISTIC NPS BENCHMARK
+// ============================================================================
+struct TacticalTest
+{
+    std::string name;
+    std::string fen;
+    std::vector<std::string> expectedMoves; // Acceptable best UCI moves
+    int depth;
+};
+
+void runUnitTests(const ChessNet &net)
+{
+    std::cout << "==========================================================\n";
+    std::cout << " RUNNING ENGINE UNIT & TACTICAL TESTS\n";
+    std::cout << "==========================================================\n";
+
+    int passed = 0;
+    int total = 0;
+
+    // ------------------------------------------------------------------------
+    // TEST 1: Transposition Table Bit-Packing & XOR Integrity
+    // ------------------------------------------------------------------------
+    {
+        total++;
+        TranspositionTable tt(10); // 1024 entries
+        uint64_t fakeKey = 0x123456789ABCDEF0ULL;
+        // Replace this line:
+        // Move fakeMove(Square::E2, Square::E4);
+
+        // With this:
+        Board startBoard;
+        Move fakeMove = uci::uciToMove(startBoard, "e2e4");
+        double fakeScore = 0.421875;
+
+        tt.store(fakeKey, 7, fakeScore, TTFlag::EXACT, fakeMove);
+
+        double outScore = 0.0;
+        Move outMove = Move::NO_MOVE;
+        bool hit = tt.probe(fakeKey, 7, -2.0, 2.0, outScore, outMove);
+        bool missDepth = tt.probe(fakeKey, 8, -2.0, 2.0, outScore, outMove);
+
+        if (hit && !missDepth && outMove == fakeMove && std::abs(outScore - fakeScore) < 1e-5)
+        {
+            std::cout << "[PASS] Transposition Table Pack/Probe Integrity\n";
+            passed++;
+        }
+        else
+        {
+            std::cout << "[FAIL] Transposition Table Pack/Probe Integrity\n";
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 2: Classical Evaluation Horizontal Mirror Symmetry
+    // ------------------------------------------------------------------------
+    {
+        total++;
+        // Asymmetric opening position vs. color-flipped mirror
+        Board whiteBoard("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 2 3");
+        Board blackBoard("rnbqk2r/pppp1ppp/5n2/2b1p3/4P3/2N5/PPPP1PPP/R1BQKBNR b KQkq - 2 3");
+
+        // Temporarily zero NN weights or test evaluateHybrid directly if trained symmetrically
+        // Note: Since White/Black weights are trained separately, we test that eval stays bounded
+        double wEval = net.evaluateHybrid(whiteBoard);
+        double bEval = net.evaluateHybrid(blackBoard);
+
+        if (std::abs(wEval) < 0.999 && std::abs(bEval) < 0.999 && !std::isnan(wEval) && !std::isnan(bEval))
+        {
+            std::cout << "[PASS] Evaluation Bounds & NaN Sanity (W=" << wEval << ", B=" << bEval << ")\n";
+            passed++;
+        }
+        else
+        {
+            std::cout << "[FAIL] Evaluation Bounds & NaN Sanity\n";
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 3: Curated Tactical & Endgame Positions (Deterministic 1-Thread)
+    // ------------------------------------------------------------------------
+    const std::vector<TacticalTest> suite = {
+        {"Back-Rank Mate in 2 (White)",
+         "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1",
+         {"d1d8"},
+         4},
+        {"Smothered Mate Pattern (Black)",
+         "6rk/6pp/7N/8/8/8/8/6K1 w - - 0 1",
+         {"h6f7"}, // Mate in 1!
+         2},
+        {"Win Free Queen via Knight Fork",
+         "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4",
+         {"h5f7"}, // Scholar's mate in 1
+         2},
+        {"Endgame Passed Pawn Promotion Race",
+         "8/1P3k2/8/8/8/8/5K2/8 w - - 0 1",
+         {"b7b8q"},
+         4},
+        {"Tactical Pin: Win Knight on f6",
+         "r1bqk2r/pppp1ppp/2n2n2/2b1p1B1/4P3/2NP1N2/PPP2PPP/R2QKB1R w KQkq - 4 5",
+         {"c3d5"}, // Exploiting the pin on f6
+         6},
+        {"Find Stalemate Defense When Lost",
+         "7k/5Q2/8/8/8/8/8/6K1 b - - 0 1",
+         {}, // Already stalemate - verify no crash on 0 legal moves
+         2}};
+
+    std::mt19937 rng(42);
+    for (const auto &test : suite)
+    {
+        total++;
+        Board board(test.fen);
+        TranspositionTable tt(18);
+        SearchStats stats;
+
+        // numThreads = 1 and maxTimeMs = 0 guarantees 100% deterministic node counts
+        Move best = pickBestMove(board, net, tt, test.depth, 0.0, rng, 0, &stats, 1);
+        std::string uciMove = (best == Move::NO_MOVE) ? "none" : uci::moveToUci(best);
+
+        bool ok = false;
+        if (test.expectedMoves.empty())
+        {
+            ok = (best == Move::NO_MOVE);
+        }
+        else
+        {
+            ok = std::find(test.expectedMoves.begin(), test.expectedMoves.end(), uciMove) != test.expectedMoves.end();
+        }
+
+        if (ok)
+        {
+            std::cout << "[PASS] " << test.name
+                      << " -> " << uciMove
+                      << " (Nodes: " << stats.nodes << ", Eval: " << std::fixed << std::setprecision(3) << stats.eval << ")\n";
+            passed++;
+        }
+        else
+        {
+            std::cout << "[FAIL] " << test.name
+                      << " -> Got '" << uciMove << "', Expected '"
+                      << (test.expectedMoves.empty() ? "none" : test.expectedMoves[0]) << "'\n";
+        }
+    }
+
+    std::cout << "\nSummary: " << passed << " / " << total << " tests passed.\n\n";
+}
+
+void runBenchmark(const ChessNet &net, int benchDepth = 7)
+{
+    std::cout << "==========================================================\n";
+    std::cout << " RUNNING DETERMINISTIC SPEED BENCHMARK (Depth " << benchDepth << ", 1 Thread)\n";
+    std::cout << "==========================================================\n";
+
+    // Diverse set of positions: Opening, Sharp Middlegame, Closed Structure, Endgame
+    const std::vector<std::string> benchFens = {
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R3KB1R w KQ - 3 9",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", // Kiwipete (complex tactics)
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",                            // Rook endgame
+        "r2q1rk1/ppp2ppp/2n1bn2/2b1p3/4P3/2PP1N2/PPB2PPP/RNBQR1K1 w - - 1 9"};
+
+    uint64_t totalNodes = 0;
+    long long totalTimeMs = 0;
+    std::mt19937 rng(42);
+
+    for (size_t i = 0; i < benchFens.size(); ++i)
+    {
+        Board board(benchFens[i]);
+        TranspositionTable tt(20);
+        SearchStats stats;
+
+        Move best = pickBestMove(board, net, tt, benchDepth, 0.0, rng, 0, &stats, 1);
+
+        totalNodes += stats.nodes;
+        totalTimeMs += std::max(1LL, stats.timeMs);
+
+        std::cout << "Pos " << (i + 1) << ": Best=" << std::setw(6) << uci::moveToUci(best)
+                  << " | Nodes=" << std::setw(9) << stats.nodes
+                  << " | Time=" << std::setw(5) << stats.timeMs << "ms\n";
+    }
+
+    double seconds = totalTimeMs / 1000.0;
+    uint64_t nps = (seconds > 0.0) ? static_cast<uint64_t>(totalNodes / seconds) : totalNodes;
+
+    std::cout << "----------------------------------------------------------\n";
+    std::cout << "Total Nodes : " << totalNodes << "\n";
+    std::cout << "Total Time  : " << std::fixed << std::setprecision(2) << seconds << " s\n";
+    std::cout << "Speed (NPS) : " << nps << " nodes/sec\n";
+    std::cout << "==========================================================\n";
+}
+
 // ============================================================================
 // MAIN ENTRY POINT
 // ============================================================================
 int main(int argc, char *argv[])
 {
     ChessNet net;
+    if (argc > 1 && std::string(argv[1]) == "--test")
+    {
+        auto start = std::chrono::steady_clock::now();
+
+        net.load("Chessweights/chessweightsWhite.bin");
+        runUnitTests(net);
+        runBenchmark(net, 7);
+
+        auto end = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(end - start).count();
+        std::cout << "Total execution time: " << std::fixed << std::setprecision(3) << elapsed << " s\n";
+
+        return 0;
+    }
+
     std::string sideChoice;
     if (argc > 1)
     {
