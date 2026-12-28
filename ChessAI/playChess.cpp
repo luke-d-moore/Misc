@@ -695,10 +695,8 @@ public:
     size_t mask;
 
     explicit TranspositionTable(size_t powerOfTwo = 18)
+        : table(size_t(1) << powerOfTwo), mask((size_t(1) << powerOfTwo) - 1)
     {
-        size_t size = size_t(1) << powerOfTwo;
-        table.resize(size);
-        mask = size - 1;
     }
 
     void clear()
@@ -2063,7 +2061,8 @@ int main(int argc, char *argv[])
             {
                 break;
             }
-            std::cout << "Invalid choice '" << sideChoice << "'. Please enter 'w' or 'b'.\n";
+            std::cout << "Listen here bellend '" << sideChoice << "' is an invalid choice. \n"
+                      << "Please enter 'w' to play as white or 'b' to play as black.\n";
         }
     }
     Color humanColor = (sideChoice == "b" || sideChoice == "B" || sideChoice == "black" || sideChoice == "Black")

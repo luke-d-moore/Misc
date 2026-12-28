@@ -695,10 +695,8 @@ public:
     size_t mask;
 
     explicit TranspositionTable(size_t powerOfTwo = 18)
+        : table(size_t(1) << powerOfTwo), mask((size_t(1) << powerOfTwo) - 1)
     {
-        size_t size = size_t(1) << powerOfTwo;
-        table.resize(size);
-        mask = size - 1;
     }
 
     void clear()
