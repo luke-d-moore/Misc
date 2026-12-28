@@ -927,7 +927,7 @@ double quiesce(Board &board, const ChessNet &net, SearchControl &sc, double alph
             double mateScore = 1.5 - (ply * 0.01);
             return (board.sideToMove() == Color::WHITE) ? -mateScore : mateScore;
         }
-        return (board.sideToMove() == Color::WHITE) ? -0.12 : 0.12; // Stalemate
+        return 0.0; // Stalemate is a true 0.0 draw
     }
 
     double standPat = 0.0;
@@ -1025,14 +1025,14 @@ double alphaBeta(Board &board, const ChessNet &net, TranspositionTable &tt, Sear
 
     uint64_t hash = board.hash();
 
-    // Detect 2-fold repetition inside the search tree (skip root ply == 0)
+    // Repetition check
     if (ply > 0)
     {
         for (int i = static_cast<int>(hashPath.size()) - 2; i >= 0; i -= 2)
         {
             if (hashPath[i] == hash)
             {
-                return (board.sideToMove() == Color::WHITE) ? -0.12 : 0.12;
+                return 0.0;
             }
         }
     }
@@ -1045,8 +1045,31 @@ double alphaBeta(Board &board, const ChessNet &net, TranspositionTable &tt, Sear
             double mateScore = 1.5 - (ply * 0.01);
             return (board.sideToMove() == Color::WHITE) ? -mateScore : mateScore;
         }
-        return (board.sideToMove() == Color::WHITE) ? -0.12 : 0.12;
+        return 0.0;
     }
+
+    // Detect 2-fold repetition inside the search tree (skip root ply == 0)
+    // if (ply > 0)
+    // {
+    //     for (int i = static_cast<int>(hashPath.size()) - 2; i >= 0; i -= 2)
+    //     {
+    //         if (hashPath[i] == hash)
+    //         {
+    //             return (board.sideToMove() == Color::WHITE) ? -0.12 : 0.12;
+    //         }
+    //     }
+    // }
+
+    // auto [reason, result] = board.isGameOver();
+    // if (reason != GameResultReason::NONE)
+    // {
+    //     if (result == GameResult::LOSE)
+    //     {
+    //         double mateScore = 1.5 - (ply * 0.01);
+    //         return (board.sideToMove() == Color::WHITE) ? -mateScore : mateScore;
+    //     }
+    //     return (board.sideToMove() == Color::WHITE) ? -0.12 : 0.12;
+    // }
 
     double ttScore = 0.0;
     Move ttMove = Move::NO_MOVE;
@@ -1170,7 +1193,8 @@ double alphaBeta(Board &board, const ChessNet &net, TranspositionTable &tt, Sear
             }
         }
 
-        if (std::abs(maxEval + 0.12) > 1e-6 && std::abs(maxEval - 0.12) > 1e-6)
+        // For White (line 645):
+        if (std::abs(maxEval) > 1e-6)
         {
             TTFlag flag = (maxEval <= origAlpha)  ? TTFlag::UPPER
                           : (maxEval >= origBeta) ? TTFlag::LOWER
@@ -1240,7 +1264,8 @@ double alphaBeta(Board &board, const ChessNet &net, TranspositionTable &tt, Sear
                 break;
             }
         }
-        if (std::abs(minEval + 0.12) > 1e-6 && std::abs(minEval - 0.12) > 1e-6)
+        // For Black (line 713):
+        if (std::abs(minEval) > 1e-6)
         {
             TTFlag flag = (minEval >= origBeta)    ? TTFlag::LOWER
                           : (minEval <= origAlpha) ? TTFlag::UPPER
@@ -2036,6 +2061,53 @@ void playHuman(ChessNet &net, Color humanColor)
     }
 }
 
+struct EndgameRolloutTest
+{
+    std::string name;
+    std::string fen;
+    Color expectedWinner;
+    int maxPlies;
+    int depth;
+};
+
+bool testEndgameRollout(const ChessNet &net, const EndgameRolloutTest &test)
+{
+    Board board(test.fen);
+    TranspositionTable tt(16);
+    std::mt19937 rng(42);
+    std::vector<uint64_t> gameHashes = {board.hash()};
+
+    int plies = 0;
+    while (board.isGameOver().first == GameResultReason::NONE && plies < test.maxPlies)
+    {
+        Move m = pickBestMove(board, net, tt, test.depth, 0.0, rng, 0, nullptr, 1, gameHashes);
+        if (m == Move::NO_MOVE)
+            break;
+
+        bool irreversible = board.isCapture(m) || (board.at(m.from()).type() == PieceType::PAWN);
+        board.makeMove(m);
+        if (irreversible)
+            gameHashes.clear();
+        gameHashes.push_back(board.hash());
+        plies++;
+    }
+
+    auto [reason, result] = board.isGameOver();
+    bool deliveredMate = (result == GameResult::LOSE && board.sideToMove() != test.expectedWinner);
+
+    if (deliveredMate)
+    {
+        std::cout << "[PASS] " << test.name << " -> Checkmate in " << plies << " plies\n";
+        return true;
+    }
+    else
+    {
+        std::cout << "[FAIL] " << test.name << " -> Failed to mate after " << plies
+                  << " plies (Reason: " << static_cast<int>(reason) << ")\n";
+        return false;
+    }
+}
+
 // ============================================================================
 // 7. AUTOMATED UNIT TESTS & DETERMINISTIC NPS BENCHMARK
 // ============================================================================
@@ -2177,6 +2249,120 @@ void runUnitTests(const ChessNet &net)
             std::cout << "[FAIL] " << test.name
                       << " -> Got '" << uciMove << "', Expected '"
                       << (test.expectedMoves.empty() ? "none" : test.expectedMoves[0]) << "'\n";
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 4: Advanced Edge Cases (Mate-in-3, Zugzwang, Underpromotion, Repetition)
+    // ------------------------------------------------------------------------
+    const std::vector<TacticalTest> advancedSuite = {
+        {"Mate in 3 (Back-Rank Queen Sacrifice)",
+         "2r3k1/5ppp/8/8/8/8/3Q1PPP/3R2K1 w - - 0 1",
+         {"d2d8"}, // 1. Qd8+ Rxd8 2. Rxd8+ Qe8 (or no blocker: mate in 2/3)
+         8},
+        {"Mate in 3 (Back-Rank Decoy Sacrifice)",
+         "2r1r1k1/5ppp/8/8/8/8/2Q2PPP/2RR2K1 w - - 0 1",
+         {"c2c8"}, // 1. Qxc8! Rxc8 2. Rd8+ Rxd8 3. Rxd8#
+         8},
+        {"Promote to rook or queen to checkmate",
+         "k7/2P5/1K6/8/8/8/8/8 w - - 0 1",
+         {"c7c8q"}, // c7c8q stalemates Black on a8; c7c8r is checkmate!
+         8},
+         {"Underpromotion to Knight for Checkmate",
+        "n7/k1P5/p1K5/8/8/8/7B/8 w - - 0 1",
+        {"c7c8n"}, // Promote to knight for checkmate on a8
+        8},
+        {"Pawn Endgame Zugzwang (Null-Move Safety)",
+         "8/8/p1p5/1p5p/1P5p/1P2PPP1/P1K1k3/8 w - - 0 1",
+         {"g3h4", "f3f4"}, // Must push a pawn; passing loses
+         8}};
+
+    for (const auto &test : advancedSuite)
+    {
+        total++;
+        Board board(test.fen);
+        TranspositionTable tt(18);
+        SearchStats stats;
+
+        Move best = pickBestMove(board, net, tt, test.depth, 0.0, rng, 0, &stats, 1);
+        std::string uciMove = (best == Move::NO_MOVE) ? "none" : uci::moveToUci(best);
+
+        bool ok = std::find(test.expectedMoves.begin(), test.expectedMoves.end(), uciMove) != test.expectedMoves.end();
+        if (ok)
+        {
+            std::cout << "[PASS] " << test.name
+                      << " -> " << uciMove
+                      << " (Nodes: " << stats.nodes << ", Eval: " << std::fixed << std::setprecision(3) << stats.eval << ")\n";
+            passed++;
+        }
+        else
+        {
+            std::cout << "[FAIL] " << test.name
+                      << " -> Got '" << uciMove << "', Expected '" << test.expectedMoves[0] << "'\n";
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 5: Repetition Draw Avoidance When Winning
+    // ------------------------------------------------------------------------
+    {
+        total++;
+        // White has a winning Queen vs Rook endgame, and previously visited this exact position
+        Board board("6k1/5ppp/8/8/8/8/5PPP/3Q2K1 w - - 0 1");
+        TranspositionTable tt(16);
+
+        // Simulate a move sequence that leads back to the current board hash
+        Board priorBoard("6k1/5ppp/8/8/8/8/5PPP/2Q3K1 w - - 0 1");
+        std::vector<uint64_t> gameHashes = {board.hash(), priorBoard.hash(), board.hash()};
+
+        Move best = pickBestMove(board, net, tt, 4, 0.0, rng, 0, nullptr, 1, gameHashes);
+        std::string uciMove = uci::moveToUci(best);
+
+        // White should NOT repeat with d1c1 if d1d8+ wins immediately
+        if (uciMove == "d1d8")
+        {
+            std::cout << "[PASS] Repetition Draw Avoidance When Winning -> " << uciMove << "\n";
+            passed++;
+        }
+        else
+        {
+            std::cout << "[FAIL] Repetition Draw Avoidance When Winning -> Got '" << uciMove << "'\n";
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 6: Full Endgame Self-Play Rollouts to Checkmate
+    // ------------------------------------------------------------------------
+    const std::vector<EndgameRolloutTest> rollouts = {
+        {
+            "Rollout: King + Rook vs Lone King",
+            "8/8/8/4k3/8/8/8/R3K3 w - - 0 1",
+            Color::WHITE,
+            50, // Max plies allowed to deliver checkmate
+            8   // Search depth per move
+        },
+        {"Rollout: King + Pawn vs Lone King (Escort & Promote)",
+         "8/8/8/8/4P3/4K3/8/4k3 w - - 0 1",
+         Color::WHITE,
+         60,
+         8},
+        {"Rollout: Lucena Rook Endgame (7th-Rank Passed Pawn)",
+         "1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1",
+         Color::WHITE,
+         70,
+         8},
+        {"Rollout: Winning piece up Endgame (Passed Pawns)",
+         "8/8/8/8/Pk3K2/3B3P/6P1/8 w - - 0 1",
+         Color::WHITE,
+         70,
+         8}};
+
+    for (const auto &rTest : rollouts)
+    {
+        total++;
+        if (testEndgameRollout(net, rTest))
+        {
+            passed++;
         }
     }
 
