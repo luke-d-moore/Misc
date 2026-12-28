@@ -1790,7 +1790,7 @@ int main(int argc, char *argv[])
         std::cout << "Loaded existing chess_weights.bin! Skipping Stage 1 and resuming self-play...\n";
     }
     std::cout << "Starting Stage 2: Self-Play Reinforcement Learning...\n";
-    runSelfPlay(net, omp_get_max_threads() * 20);
+    runSelfPlay(net, omp_get_max_threads() * 100);
     net.save("chess_weights.bin");
     std::cout << "All training complete! Run './chess_ai play' to challenge your AI.\n";
 
