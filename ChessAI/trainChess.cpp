@@ -258,8 +258,6 @@ public:
         return std::tanh(outSum);
     }
 
-    // Fused 1-pass evaluation: NN + Material + PSTs + Pawn Structure + Scaled King Safety + Space
-    // Fused 1-pass evaluation: NN + Material + PSTs + Pawn Structure + Scaled King Safety + Space + Endgame Mop-Up
     // Fused 1-pass evaluation: NN + Material + PSTs + Pawn Structure + Scaled King Safety + Space + Endgame Mop-Up
     double evaluateHybrid(const Board &board) const
     {
@@ -502,7 +500,7 @@ public:
             }
             else if (!cr.has(Color::WHITE))
             {
-                safetyScore -= 0.45 * attackScale;
+                safetyScore -= (hasBlackQueen ? 0.65 : 0.45) * attackScale;
             }
             int zoneAttackers = 0;
             for (int i = 0; i < numBAtt; ++i)
@@ -537,7 +535,7 @@ public:
             }
             else if (!cr.has(Color::BLACK))
             {
-                safetyScore += 0.45 * attackScale;
+                safetyScore += (hasWhiteQueen ? 0.65 : 0.45) * attackScale;
             }
             int zoneAttackers = 0;
             for (int i = 0; i < numWAtt; ++i)
@@ -551,6 +549,7 @@ public:
                 safetyScore += 0.42 * (zoneAttackers - 1) * zoneAttackers + qBonus;
             }
         }
+
         if (numWAtt > numBAtt)
             classicalDiff += 0.25 * (numWAtt - numBAtt);
         else if (numBAtt > numWAtt)
@@ -569,13 +568,19 @@ public:
         if (board.at(Square(52)) == Piece::BLACKPAWN && board.at(Square(44)) != Piece::NONE)
             pawnStructureScore += 0.28;
         // 5. Penalize Queen trades when down material (keep attacking chances alive)
+        // 5. Queen Trade Logic: Keep Queens on for gambit/development attacks; only simplify when clearly up material
         if (!hasWhiteQueen && !hasBlackQueen)
         {
             if (classicalDiff < -0.5)
-                classicalDiff -= 0.35;
-            else if (classicalDiff > 0.5)
-                classicalDiff += 0.35;
+                classicalDiff -= 0.35; // Penalize trading Queens when behind
+            else if (classicalDiff >= 2.0)
+                classicalDiff += 0.35; // Only reward simplifying into an endgame when up >= 2.0 pawns
+            else if (whiteDeveloped - blackDeveloped >= 2)
+                classicalDiff -= 0.25; // White has a gambit/development lead -> keep Queens on to attack!
+            else if (blackDeveloped - whiteDeveloped >= 2)
+                classicalDiff += 0.25; // Black has a gambit/development lead -> keep Queens on to attack!
         }
+
         // 6. Endgame Mop-Up & Passed-Pawn Escort (when ahead against a lone/stripped enemy army)
         if (std::abs(classicalDiff) >= 1.5)
         {
@@ -676,79 +681,105 @@ enum class TTFlag : uint8_t
     LOWER = 2,
     UPPER = 3
 };
-struct TTEntry
+
+struct AtomicTTEntry
 {
-    uint64_t key = 0;
-    double score = 0.0;
-    int16_t depth = -1;
-    TTFlag flag = TTFlag::NONE;
-    Move bestMove = Move::NO_MOVE;
+    std::atomic<uint64_t> keyXorData{0};
+    std::atomic<uint64_t> data{0};
 };
+
 class TranspositionTable
 {
 public:
-    std::vector<TTEntry> table;
+    std::vector<AtomicTTEntry> table;
     size_t mask;
+
     explicit TranspositionTable(size_t powerOfTwo = 18)
     {
         size_t size = size_t(1) << powerOfTwo;
         table.resize(size);
         mask = size - 1;
     }
+
     void clear()
     {
-        std::fill(table.begin(), table.end(), TTEntry{});
+        for (auto &slot : table)
+        {
+            slot.keyXorData.store(0, std::memory_order_relaxed);
+            slot.data.store(0, std::memory_order_relaxed);
+        }
     }
-    static inline uint64_t computeSignature(uint64_t key, int depth, double score, TTFlag flag, Move bestMove)
+
+    static inline uint64_t packData(int depth, double score, TTFlag flag, Move bestMove)
     {
-        uint64_t scoreBits = 0;
-        std::memcpy(&scoreBits, &score, sizeof(double));
-        return key ^ scoreBits ^ (static_cast<uint64_t>(bestMove.move()) << 16) ^ (static_cast<uint64_t>(static_cast<uint16_t>(depth)) << 32) ^ (static_cast<uint64_t>(flag) << 48);
+        // Quantize score to int32 (1e-6 precision) so everything fits in 64 bits
+        int32_t qScore = static_cast<int32_t>(std::round(score * 1000000.0));
+        uint64_t uScore = static_cast<uint32_t>(qScore);
+        uint64_t uMove = static_cast<uint16_t>(bestMove.move());
+        uint64_t uDepth = static_cast<uint8_t>(std::clamp(depth, 0, 255));
+        uint64_t uFlag = static_cast<uint8_t>(flag);
+        return uScore | (uMove << 32) | (uDepth << 48) | (uFlag << 56);
     }
+
     bool probe(uint64_t key, int depth, double alpha, double beta, double &outScore, Move &outBestMove) const
     {
-        TTEntry entry = table[key & mask];
-        if (entry.flag != TTFlag::NONE &&
-            entry.key == computeSignature(key, entry.depth, entry.score, entry.flag, entry.bestMove))
+        const AtomicTTEntry &slot = table[key & mask];
+        uint64_t k = slot.keyXorData.load(std::memory_order_relaxed);
+        uint64_t d = slot.data.load(std::memory_order_relaxed);
+
+        if ((k ^ d) != key || d == 0)
+            return false;
+
+        TTFlag flag = static_cast<TTFlag>((d >> 56) & 0xFF);
+        if (flag == TTFlag::NONE)
+            return false;
+
+        int entryDepth = static_cast<int>((d >> 48) & 0xFF);
+        uint16_t rawMove = static_cast<uint16_t>((d >> 32) & 0xFFFF);
+        int32_t qScore = static_cast<int32_t>(d & 0xFFFFFFFFULL);
+        double entryScore = static_cast<double>(qScore) / 1000000.0;
+
+        outBestMove = Move(rawMove);
+        if (entryDepth >= depth)
         {
-            outBestMove = entry.bestMove;
-            if (entry.depth >= depth)
+            if (flag == TTFlag::EXACT)
             {
-                if (entry.flag == TTFlag::EXACT)
-                {
-                    outScore = entry.score;
-                    return true;
-                }
-                if (entry.flag == TTFlag::LOWER && entry.score >= beta)
-                {
-                    outScore = entry.score;
-                    return true;
-                }
-                if (entry.flag == TTFlag::UPPER && entry.score <= alpha)
-                {
-                    outScore = entry.score;
-                    return true;
-                }
+                outScore = entryScore;
+                return true;
+            }
+            if (flag == TTFlag::LOWER && entryScore >= beta)
+            {
+                outScore = entryScore;
+                return true;
+            }
+            if (flag == TTFlag::UPPER && entryScore <= alpha)
+            {
+                outScore = entryScore;
+                return true;
             }
         }
         return false;
     }
+
     void store(uint64_t key, int depth, double score, TTFlag flag, Move bestMove)
     {
-        TTEntry &slot = table[key & mask];
-        uint64_t sig = computeSignature(key, depth, score, flag, bestMove);
-        if (slot.flag == TTFlag::NONE || depth >= slot.depth || slot.key != sig)
+        AtomicTTEntry &slot = table[key & mask];
+        uint64_t oldK = slot.keyXorData.load(std::memory_order_relaxed);
+        uint64_t oldD = slot.data.load(std::memory_order_relaxed);
+
+        int oldDepth = static_cast<int>((oldD >> 48) & 0xFF);
+        uint16_t oldMove = static_cast<uint16_t>((oldD >> 32) & 0xFFFF);
+
+        if ((oldK ^ oldD) != key || depth >= oldDepth)
         {
-            TTEntry newEntry;
-            newEntry.score = score;
-            newEntry.depth = static_cast<int16_t>(depth);
-            newEntry.flag = flag;
-            newEntry.bestMove = (bestMove != Move::NO_MOVE) ? bestMove : slot.bestMove;
-            newEntry.key = computeSignature(key, newEntry.depth, newEntry.score, newEntry.flag, newEntry.bestMove);
-            slot = newEntry;
+            Move finalMove = (bestMove != Move::NO_MOVE) ? bestMove : Move(oldMove);
+            uint64_t newD = packData(depth, score, flag, finalMove);
+            slot.data.store(newD, std::memory_order_relaxed);
+            slot.keyXorData.store(key ^ newD, std::memory_order_relaxed);
         }
     }
 };
+
 constexpr int MAX_PLY = 64;
 int LMR_TABLE[64][64];
 bool lmrInitialized = false;
@@ -882,36 +913,69 @@ double quiesce(Board &board, const ChessNet &net, SearchControl &sc, double alph
 {
     if (sc.timeExpired())
         return 0.0;
-    double standPat = net.evaluateHybrid(board);
+
+    bool inCheck = board.inCheck();
     int stackIdx = std::min(ply, MAX_PLY + 11);
+    Movelist &allMoves = sc.qFilterStack[stackIdx];
+    Movelist &moves = sc.moveStack[stackIdx];
+    allMoves.clear();
+    moves.clear();
+    movegen::legalmoves(allMoves, board);
+
+    if (allMoves.empty())
+    {
+        if (inCheck)
+        {
+            double mateScore = 1.5 - (ply * 0.01);
+            return (board.sideToMove() == Color::WHITE) ? -mateScore : mateScore;
+        }
+        return (board.sideToMove() == Color::WHITE) ? -0.12 : 0.12; // Stalemate
+    }
+
+    double standPat = 0.0;
+    if (!inCheck)
+    {
+        standPat = net.evaluateHybrid(board);
+        if (board.sideToMove() == Color::WHITE)
+        {
+            if (standPat >= beta)
+                return beta;
+            if (qDepth <= 0)
+                return standPat;
+            if (standPat > alpha)
+                alpha = standPat;
+        }
+        else
+        {
+            if (standPat <= alpha)
+                return alpha;
+            if (qDepth <= 0)
+                return standPat;
+            if (standPat < beta)
+                beta = standPat;
+        }
+    }
+
+    for (const auto &m : allMoves)
+    {
+        if (inCheck || board.isCapture(m) || m.typeOf() == Move::PROMOTION ||
+            (qDepth == 4 && board.givesCheck(m) != CheckType::NO_CHECK))
+        {
+            moves.add(m);
+        }
+    }
+
+    sortMoves(moves, board, Move::NO_MOVE, Move::NO_MOVE, Move::NO_MOVE, sc.history);
     if (board.sideToMove() == Color::WHITE)
     {
-        if (standPat >= beta)
-            return beta;
-        if (qDepth <= 0)
-            return standPat;
-        if (standPat > alpha)
-            alpha = standPat;
-        Movelist &allMoves = sc.qFilterStack[stackIdx];
-        Movelist &moves = sc.moveStack[stackIdx];
-        allMoves.clear();
-        moves.clear();
-        movegen::legalmoves(allMoves, board);
-
-        for (const auto &m : allMoves)
-        {
-            if (board.isCapture(m) || m.typeOf() == Move::PROMOTION || (qDepth == 4 && board.givesCheck(m) != CheckType::NO_CHECK))
-            {
-                moves.add(m);
-            }
-        }
-
-        sortMoves(moves, board, Move::NO_MOVE, Move::NO_MOVE, Move::NO_MOVE, sc.history);
         for (const auto &move : moves)
         {
-            double victimVal = std::abs(getPieceValue(board.at(move.to())));
-            if (standPat + (victimVal / 5.0) + 0.25 < alpha && move.typeOf() != Move::PROMOTION)
-                continue;
+            if (!inCheck && move.typeOf() != Move::PROMOTION)
+            {
+                double victimVal = std::abs(getPieceValue(board.at(move.to())));
+                if (standPat + (victimVal / 5.0) + 0.25 < alpha)
+                    continue;
+            }
             board.makeMove(move);
             double score = quiesce(board, net, sc, alpha, beta, ply + 1, qDepth - 1);
             board.unmakeMove(move);
@@ -926,32 +990,14 @@ double quiesce(Board &board, const ChessNet &net, SearchControl &sc, double alph
     }
     else
     {
-        if (standPat <= alpha)
-            return alpha;
-        if (qDepth <= 0)
-            return standPat;
-        if (standPat < beta)
-            beta = standPat;
-        Movelist &allMoves = sc.qFilterStack[stackIdx];
-        Movelist &moves = sc.moveStack[stackIdx];
-        allMoves.clear();
-        moves.clear();
-        movegen::legalmoves(allMoves, board);
-
-        for (const auto &m : allMoves)
-        {
-            if (board.isCapture(m) || m.typeOf() == Move::PROMOTION || (qDepth == 4 && board.givesCheck(m) != CheckType::NO_CHECK))
-            {
-                moves.add(m);
-            }
-        }
-
-        sortMoves(moves, board, Move::NO_MOVE, Move::NO_MOVE, Move::NO_MOVE, sc.history);
         for (const auto &move : moves)
         {
-            double victimVal = std::abs(getPieceValue(board.at(move.to())));
-            if (standPat - (victimVal / 5.0) - 0.25 > beta && move.typeOf() != Move::PROMOTION)
-                continue;
+            if (!inCheck && move.typeOf() != Move::PROMOTION)
+            {
+                double victimVal = std::abs(getPieceValue(board.at(move.to())));
+                if (standPat - (victimVal / 5.0) - 0.25 > beta)
+                    continue;
+            }
             board.makeMove(move);
             double score = quiesce(board, net, sc, alpha, beta, ply + 1, qDepth - 1);
             board.unmakeMove(move);
@@ -998,7 +1044,7 @@ double alphaBeta(Board &board, const ChessNet &net, TranspositionTable &tt, Sear
     {
         if (result == GameResult::LOSE)
         {
-            double mateScore = 1.0 + (depth * 0.01);
+            double mateScore = 1.5 - (ply * 0.01);
             return (board.sideToMove() == Color::WHITE) ? -mateScore : mateScore;
         }
         return (board.sideToMove() == Color::WHITE) ? -0.12 : 0.12;
@@ -1125,10 +1171,15 @@ double alphaBeta(Board &board, const ChessNet &net, TranspositionTable &tt, Sear
                 break;
             }
         }
-        TTFlag flag = (maxEval <= origAlpha)  ? TTFlag::UPPER
-                      : (maxEval >= origBeta) ? TTFlag::LOWER
-                                              : TTFlag::EXACT;
-        tt.store(hash, depth, maxEval, flag, bestMove);
+
+        if (std::abs(maxEval + 0.12) > 1e-6 && std::abs(maxEval - 0.12) > 1e-6)
+        {
+            TTFlag flag = (maxEval <= origAlpha)  ? TTFlag::UPPER
+                          : (maxEval >= origBeta) ? TTFlag::LOWER
+                                                  : TTFlag::EXACT;
+            tt.store(hash, depth, maxEval, flag, bestMove);
+        }
+
         return maxEval;
     }
     else
@@ -1191,10 +1242,14 @@ double alphaBeta(Board &board, const ChessNet &net, TranspositionTable &tt, Sear
                 break;
             }
         }
-        TTFlag flag = (minEval >= origBeta)    ? TTFlag::LOWER
-                      : (minEval <= origAlpha) ? TTFlag::UPPER
-                                               : TTFlag::EXACT;
-        tt.store(hash, depth, minEval, flag, bestMove);
+        if (std::abs(minEval + 0.12) > 1e-6 && std::abs(minEval - 0.12) > 1e-6)
+        {
+            TTFlag flag = (minEval >= origBeta)    ? TTFlag::LOWER
+                          : (minEval <= origAlpha) ? TTFlag::UPPER
+                                                   : TTFlag::EXACT;
+            tt.store(hash, depth, minEval, flag, bestMove);
+        }
+
         return minEval;
     }
 }
@@ -1557,8 +1612,8 @@ const std::vector<OpeningLine> OPENINGS = {
 void runSelfPlay(ChessNet &net, int numGames)
 {
     int whiteWins = 0, blackWins = 0, draws = 0;
-    const int batchSize = 110;
-    const int depth = 12;
+    const int batchSize = omp_get_max_threads() * 5;
+    const int depth = 8;
     uint32_t baseSeed = std::random_device{}();
     net.syncFloatWeights();
     std::filesystem::create_directories("Chessweights");
@@ -1699,7 +1754,7 @@ void runSelfPlay(ChessNet &net, int numGames)
 
         // Save both the rolling latest file and the game-count snapshot
         net.save("chess_weights.bin");
-        if (completed == 880 || completed == 1100 || completed == 1650 || completed == 2200)
+        if (completed == batchSize*5 || completed == batchSize*10 || completed == batchSize*15 || completed == numGames)
         {
             net.save("Chessweights/chessweightsDepth" + std::to_string(depth) + "_" + std::to_string(completed) + "-new_games.bin");
         }
@@ -1735,7 +1790,7 @@ int main(int argc, char *argv[])
         std::cout << "Loaded existing chess_weights.bin! Skipping Stage 1 and resuming self-play...\n";
     }
     std::cout << "Starting Stage 2: Self-Play Reinforcement Learning...\n";
-    runSelfPlay(net, 2200);
+    runSelfPlay(net, omp_get_max_threads() * 20);
     net.save("chess_weights.bin");
     std::cout << "All training complete! Run './chess_ai play' to challenge your AI.\n";
 
