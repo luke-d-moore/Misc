@@ -2096,10 +2096,10 @@ struct TacticalTest
     int depth;
 };
 
-void runUnitTests(const ChessNet &net)
+void runUnitTests(const ChessNet &net, const std::string &enginename)
 {
     std::cout << "==========================================================\n";
-    std::cout << " RUNNING ENGINE UNIT & TACTICAL TESTS\n";
+    std::cout << " RUNNING ENGINE UNIT & TACTICAL TESTS for " << enginename << "\n";
     std::cout << "==========================================================\n";
 
     int passed = 0;
@@ -2245,10 +2245,10 @@ void runUnitTests(const ChessNet &net)
          "k7/2P5/1K6/8/8/8/8/8 w - - 0 1",
          {"c7c8q"}, // c7c8q stalemates Black on a8; c7c8r is checkmate!
          8},
-         {"Underpromotion to Knight for Checkmate",
-        "n7/k1P5/p1K5/8/8/8/7B/8 w - - 0 1",
-        {"c7c8n"}, // Promote to knight for checkmate on a8
-        8},
+        {"Underpromotion to Knight for Checkmate",
+         "n7/k1P5/p1K5/8/8/8/7B/8 w - - 0 1",
+         {"c7c8n"}, // Promote to knight for checkmate on a8
+         8},
         {"Pawn Endgame Zugzwang (Null-Move Safety)",
          "8/8/p1p5/1p5p/1P5p/1P2PPP1/P1K1k3/8 w - - 0 1",
          {"g3h4", "f3f4"}, // Must push a pawn; passing loses
@@ -2343,6 +2343,91 @@ void runUnitTests(const ChessNet &net)
         }
     }
 
+    // ------------------------------------------------------------------------
+    // TEST 7: Black-to-Move, En Passant, Castling & Poisoned Capture Chain
+    // ------------------------------------------------------------------------
+    const std::vector<TacticalTest> gapSuite = {
+        {"Black to Move: Back-Rank Mate in 2",
+         "3r2k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1",
+         {"d8d1"},
+         4},
+        {"En Passant Checkmate in 1",
+         "8/8/8/1k6/2pP4/2P5/1K6/8 b - d3 0 1",
+         {"c4d3"}, // cxd3# is forced checkmate in 1 via en passant
+         2},
+        {"Castling to Checkmate & Win",
+         "8/8/8/8/8/8/1R6/R3K1k1 w Q - 0 1",
+         {"e1c1"}, // Castling steps off the open e-file and connects the Rook
+         6},
+        {"Quiescence Horizon: Avoid Poisoned Pawn (Trapped Queen)",
+         "rnb1kbnr/pp1ppppp/8/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 3",
+         {"b1c3", "d2d4", "f1c4", "f1b5"}, // Normal development (no silly Queen grabs)
+         4}};
+
+    for (const auto &test : gapSuite)
+    {
+        total++;
+        Board board(test.fen);
+        TranspositionTable tt(18);
+        SearchStats stats;
+        Move best = pickBestMove(board, net, tt, test.depth, 0.0, rng, 0, &stats, 1);
+        std::string uciMove = (best == Move::NO_MOVE) ? "none" : uci::moveToUci(best);
+
+        bool ok = std::find(test.expectedMoves.begin(), test.expectedMoves.end(), uciMove) != test.expectedMoves.end();
+        if (ok)
+        {
+            std::cout << "[PASS] " << test.name << " -> " << uciMove
+                      << " (Nodes: " << stats.nodes << ")\n";
+            passed++;
+        }
+        else
+        {
+            std::cout << "[FAIL] " << test.name << " -> Got '" << uciMove << "'\n";
+        }
+    }
+
+    // Black Endgame Rollout + King & Queen Stalemate Avoidance Rollout
+    const std::vector<EndgameRolloutTest> extraRollouts = {
+        {"Rollout (Black): King + Pawn vs Lone King",
+         "4K3/8/4k3/4p3/8/8/8/8 b - - 0 1",
+         Color::BLACK,
+         60,
+         8},
+        {"Rollout: King + Queen vs Lone King (No Stalemate)",
+         "8/8/8/4k3/8/8/8/3QK3 w - - 0 1",
+         Color::WHITE,
+         40,
+         6}};
+
+    for (const auto &rTest : extraRollouts)
+    {
+        total++;
+        if (testEndgameRollout(net, rTest))
+            passed++;
+    }
+
+    // Multi-Threaded OpenMP Lazy SMP Smoke Test
+    {
+        total++;
+        Board board("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
+        TranspositionTable tt(18);
+        SearchStats stats;
+        Move best = pickBestMove(board, net, tt, 12, 0.0, rng, 150, &stats, 4);
+        Movelist legal;
+        movegen::legalmoves(legal, board);
+
+        if (best != Move::NO_MOVE && std::find(legal.begin(), legal.end(), best) != legal.end() && stats.depthReached >= 4)
+        {
+            std::cout << "[PASS] Multi-Threaded Lazy SMP Smoke Test -> " << uci::moveToUci(best)
+                      << " (Depth: " << stats.depthReached << ", Nodes: " << stats.nodes << ")\n";
+            passed++;
+        }
+        else
+        {
+            std::cout << "[FAIL] Multi-Threaded Lazy SMP Smoke Test\n";
+        }
+    }
+
     std::cout << "\nSummary: " << passed << " / " << total << " tests passed.\n\n";
 }
 
@@ -2401,7 +2486,11 @@ int main(int argc, char *argv[])
         auto start = std::chrono::steady_clock::now();
 
         net.load("Chessweights/chessweightsWhite.bin");
-        runUnitTests(net);
+        runUnitTests(net, "White");
+        runBenchmark(net, 7);
+
+        net.load("Chessweights/chessweightsBlack.bin");
+        runUnitTests(net, "Black");
         runBenchmark(net, 7);
 
         auto end = std::chrono::steady_clock::now();
