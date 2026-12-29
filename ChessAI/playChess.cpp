@@ -2236,19 +2236,19 @@ void runUnitTests(const ChessNet &net, const std::string &enginename)
         {"Mate in 3 (Back-Rank Queen Sacrifice)",
          "2r3k1/5ppp/8/8/8/8/3Q1PPP/3R2K1 w - - 0 1",
          {"d2d8"}, // 1. Qd8+ Rxd8 2. Rxd8+ Qe8 (or no blocker: mate in 2/3)
-         8},
+         4},
         {"Mate in 3 (Back-Rank Decoy Sacrifice)",
          "2r1r1k1/5ppp/8/8/8/8/2Q2PPP/2RR2K1 w - - 0 1",
          {"c2c8"}, // 1. Qxc8! Rxc8 2. Rd8+ Rxd8 3. Rxd8#
-         8},
+         6},
         {"Promote to rook or queen to checkmate",
          "k7/2P5/1K6/8/8/8/8/8 w - - 0 1",
          {"c7c8q"}, // c7c8q stalemates Black on a8; c7c8r is checkmate!
-         8},
+         2},
         {"Underpromotion to Knight for Checkmate",
          "n7/k1P5/p1K5/8/8/8/7B/8 w - - 0 1",
          {"c7c8n"}, // Promote to knight for checkmate on a8
-         8},
+         2},
         {"Pawn Endgame Zugzwang (Null-Move Safety)",
          "8/8/p1p5/1p5p/1P5p/1P2PPP1/P1K1k3/8 w - - 0 1",
          {"g3h4", "f3f4"}, // Must push a pawn; passing loses
@@ -2322,17 +2322,17 @@ void runUnitTests(const ChessNet &net, const std::string &enginename)
          "8/8/8/8/4P3/4K3/8/4k3 w - - 0 1",
          Color::WHITE,
          60,
-         8},
+         4},
         {"Rollout: Lucena Rook Endgame (7th-Rank Passed Pawn)",
          "1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1",
          Color::WHITE,
          70,
-         8},
+         4},
         {"Rollout: Winning piece up Endgame (Passed Pawns)",
          "8/8/8/8/Pk3K2/3B3P/6P1/8 w - - 0 1",
          Color::WHITE,
          70,
-         8}};
+         4}};
 
     for (const auto &rTest : rollouts)
     {
@@ -2350,7 +2350,7 @@ void runUnitTests(const ChessNet &net, const std::string &enginename)
         {"Black to Move: Back-Rank Mate in 2",
          "3r2k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1",
          {"d8d1"},
-         4},
+         2},
         {"En Passant Checkmate in 1",
          "8/8/8/1k6/2pP4/2P5/1K6/8 b - d3 0 1",
          {"c4d3"}, // cxd3# is forced checkmate in 1 via en passant
@@ -2358,7 +2358,7 @@ void runUnitTests(const ChessNet &net, const std::string &enginename)
         {"Castling to Checkmate & Win",
          "8/8/8/8/8/8/1R6/R3K1k1 w Q - 0 1",
          {"e1c1"}, // Castling steps off the open e-file and connects the Rook
-         6},
+         2},
         {"Quiescence Horizon: Avoid Poisoned Pawn (Trapped Queen)",
          "rnb1kbnr/pp1ppppp/8/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 3",
          {"b1c3", "d2d4", "f1c4", "f1b5"}, // Normal development (no silly Queen grabs)
@@ -2392,12 +2392,12 @@ void runUnitTests(const ChessNet &net, const std::string &enginename)
          "4K3/8/4k3/4p3/8/8/8/8 b - - 0 1",
          Color::BLACK,
          60,
-         8},
+         6},
         {"Rollout: King + Queen vs Lone King (No Stalemate)",
          "8/8/8/4k3/8/8/8/3QK3 w - - 0 1",
          Color::WHITE,
          40,
-         6}};
+         4}};
 
     for (const auto &rTest : extraRollouts)
     {
@@ -2487,11 +2487,11 @@ int main(int argc, char *argv[])
 
         net.load("Chessweights/chessweightsWhite.bin");
         runUnitTests(net, "White");
-        runBenchmark(net, 7);
+        runBenchmark(net, 6);
 
         net.load("Chessweights/chessweightsBlack.bin");
         runUnitTests(net, "Black");
-        runBenchmark(net, 7);
+        runBenchmark(net, 6);
 
         auto end = std::chrono::steady_clock::now();
         double elapsed = std::chrono::duration<double>(end - start).count();
