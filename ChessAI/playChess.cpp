@@ -423,7 +423,7 @@ void runUnitTests(const ChessNet &net, const std::string &enginename)
          2},
         {"Pawn Endgame Zugzwang (Null-Move Safety)",
          "8/8/p1p5/1p5p/1P5p/1P2PPP1/P1K1k3/8 w - - 0 1",
-         {"g3h4", "f3f4"}, // Must push a pawn; passing loses
+         {"g3h4"}, // Must push a pawn; passing loses
          8}};
 
     for (const auto &test : advancedSuite)
@@ -493,17 +493,17 @@ void runUnitTests(const ChessNet &net, const std::string &enginename)
         {"Rollout: King + Pawn vs Lone King (Escort & Promote)",
          "8/8/8/8/4P3/4K3/8/4k3 w - - 0 1",
          Color::WHITE,
-         60,
+         40,
          4},
         {"Rollout: Lucena Rook Endgame (7th-Rank Passed Pawn)",
          "1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1",
          Color::WHITE,
-         70,
+         50,
          4},
         {"Rollout: Winning piece up Endgame (Passed Pawns)",
          "8/8/8/8/Pk3K2/3B3P/6P1/8 w - - 0 1",
          Color::WHITE,
-         70,
+         40,
          4}};
 
     for (const auto &rTest : rollouts)
@@ -563,12 +563,12 @@ void runUnitTests(const ChessNet &net, const std::string &enginename)
         {"Rollout (Black): King + Pawn vs Lone King",
          "4K3/8/4k3/4p3/8/8/8/8 b - - 0 1",
          Color::BLACK,
-         60,
+         30,
          6},
         {"Rollout: King + Queen vs Lone King (No Stalemate)",
          "8/8/8/4k3/8/8/8/3QK3 w - - 0 1",
          Color::WHITE,
-         40,
+         30,
          4}};
 
     for (const auto &rTest : extraRollouts)
@@ -658,11 +658,11 @@ int main(int argc, char *argv[])
         auto start = std::chrono::steady_clock::now();
 
         net.load("Chessweights/chessweightsWhite.bin");
-        runUnitTests(net, "White");
+        //runUnitTests(net, "White");
         runBenchmark(net, 6);
 
         net.load("Chessweights/chessweightsBlack.bin");
-        runUnitTests(net, "Black");
+        //runUnitTests(net, "Black");
         runBenchmark(net, 6);
 
         auto end = std::chrono::steady_clock::now();

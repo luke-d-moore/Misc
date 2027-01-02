@@ -181,7 +181,7 @@ TEST_CASE_FIXTURE(EngineFixture, "Full Engine Tactical, Endgame, and SMP Suite")
                     {"Mate in 3 (Back-Rank Decoy Sacrifice)", "2r1r1k1/5ppp/8/8/8/8/2Q2PPP/2RR2K1 w - - 0 1", {"c2c8"}, 6},
                     {"Promote to rook or queen to checkmate", "k7/2P5/1K6/8/8/8/8/8 w - - 0 1", {"c7c8q"}, 2},
                     {"Underpromotion to Knight for Checkmate", "n7/k1P5/p1K5/8/8/8/7B/8 w - - 0 1", {"c7c8n"}, 2},
-                    {"Pawn Endgame Zugzwang (Null-Move Safety)", "8/8/p1p5/1p5p/1P5p/1P2PPP1/P1K1k3/8 w - - 0 1", {"g3h4", "f3f4"}, 8}};
+                    {"Pawn Endgame Zugzwang (Null-Move Safety)", "8/8/p1p5/1p5p/1P5p/1P2PPP1/P1K1k3/8 w - - 0 1", {"g3h4"}, 8}};
 
                 for (const auto &tc : advancedSuite)
                 {
@@ -220,15 +220,15 @@ TEST_CASE_FIXTURE(EngineFixture, "Full Engine Tactical, Endgame, and SMP Suite")
             {
                 CHECK_MESSAGE(runEndgameRollout(net, "8/8/8/4k3/8/8/8/R3K3 w - - 0 1", chess::Color::WHITE, 50, 8),
                               "Failed: King + Rook vs Lone King");
-                CHECK_MESSAGE(runEndgameRollout(net, "8/8/8/8/4P3/4K3/8/4k3 w - - 0 1", chess::Color::WHITE, 60, 4),
+                CHECK_MESSAGE(runEndgameRollout(net, "8/8/8/8/4P3/4K3/8/4k3 w - - 0 1", chess::Color::WHITE, 40, 4),
                               "Failed: King + Pawn vs Lone King");
-                CHECK_MESSAGE(runEndgameRollout(net, "1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1", chess::Color::WHITE, 70, 4),
+                CHECK_MESSAGE(runEndgameRollout(net, "1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1", chess::Color::WHITE, 50, 4),
                               "Failed: Lucena Rook Endgame");
-                CHECK_MESSAGE(runEndgameRollout(net, "8/8/8/8/Pk3K2/3B3P/6P1/8 w - - 0 1", chess::Color::WHITE, 70, 4),
+                CHECK_MESSAGE(runEndgameRollout(net, "8/8/8/8/Pk3K2/3B3P/6P1/8 w - - 0 1", chess::Color::WHITE, 40, 4),
                               "Failed: Winning piece up Endgame");
-                CHECK_MESSAGE(runEndgameRollout(net, "4K3/8/4k3/4p3/8/8/8/8 b - - 0 1", chess::Color::BLACK, 60, 6),
+                CHECK_MESSAGE(runEndgameRollout(net, "4K3/8/4k3/4p3/8/8/8/8 b - - 0 1", chess::Color::BLACK, 30, 6),
                               "Failed (Black): King + Pawn vs Lone King");
-                CHECK_MESSAGE(runEndgameRollout(net, "8/8/8/4k3/8/8/8/3QK3 w - - 0 1", chess::Color::WHITE, 40, 4),
+                CHECK_MESSAGE(runEndgameRollout(net, "8/8/8/4k3/8/8/8/3QK3 w - - 0 1", chess::Color::WHITE, 30, 4),
                               "Failed: King + Queen vs Lone King (No Stalemate)");
             }
             // ----------------------------------------------------------------
